@@ -129,7 +129,21 @@ static void sampleStartEditingTests(){
     for(int i=0;i<1000&&!processor.ready.load();++i){renderChecked(processor,audio,midi);juce::Thread::sleep(2);}check(processor.ready.load(),"Zoomed song fixture did not load");
     auto request=juce::JSON::parse("{\"from\":0.24,\"to\":0.26,\"bins\":128}");request.getDynamicObject()->setProperty("trackId",track["id"]);const auto song=processor.waveformRegion(request);
     check(song["peaks"].size()==128&&(double)song["peaks"][0]==0&&(double)song["peaks"][127]>.2,"High-resolution song waveform missed the local PCM boundary");
+    request.getDynamicObject()->setProperty("count",16);
+    const int generation=processor.audioGeneration();
+    const auto points=processor.transientCues(request,generation,{});
+    check(points["trackId"]==track["id"]&&points["positions"].size()==1&&
+          std::abs((double)points["positions"][0]-5999.0/24000)<1e-9,
+          "Random cues did not use the active song's PCM and its exact zero before the attack");
+    check(processor.getCue(0,0)<0&&!processor.playing.load()&&processor.playhead.load()==0,
+          "Analyzing a waveform moved the transport or wrote cues");
+    rejected=false;try{processor.transientCues(request,generation,[]{return true;});}catch(const std::exception&){rejected=true;}
+    check(rejected,"Cancelled random cues returned a cached result");
+    processor.unloadSong();
+    rejected=false;try{processor.transientCues(request,generation,{});}catch(const std::exception&){rejected=true;}
+    check(rejected,"Random cue reader accepted a stale song generation");
     std::cout<<"PASS: non-destructive sample-start editing, MIDI offsets/stereo/PCM, retained-file undo, compatible restart, finite validation and zoomed song/sample waveforms; no callback allocation\n";
+    std::cout<<"PASS: active PCM random-cue reader, non-destructive analysis and generation/cancellation checks\n";
 }
 
 static void mediaEditingTests(){

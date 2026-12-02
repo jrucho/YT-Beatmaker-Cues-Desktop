@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.9
+
+- Roll the dice between Zoom and Mark in native Cues to place cues near
+  waveform attacks, at nearby PCM zero crossings. Only the selected bank’s
+  cue pads change; sample pads and loopers are skipped. One Undo restores the bank.
+- Keep the 1.0.8-r2 library, search, Now Playing and Home improvements. The
+  full desktop studio is rebuilt from its exact 1.0.8-r2 source with only
+  the displayed and packaged version changed.
+
 ## 1.0.8
 
 - Open the playing playlist at the current song, including when opening the

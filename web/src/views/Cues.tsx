@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ArrowLeftIcon, ArrowsClockwiseIcon, QueueIcon, ArrowsOutSimpleIcon, CheckIcon, EraserIcon, FileAudioIcon, PencilSimpleIcon } from "@phosphor-icons/react";
+import { ArrowLeftIcon, ArrowsClockwiseIcon, QueueIcon, ArrowsOutSimpleIcon, CheckIcon, DiceFiveIcon, EraserIcon, FileAudioIcon, PencilSimpleIcon, SpinnerGapIcon } from "@phosphor-icons/react";
 import { Link } from "react-router";
 import { Scrubber, Transport } from "../components/Controls";
 import { Modal } from "../components/Modal";
@@ -29,12 +29,13 @@ import { toast } from "../stores/ui";
 import { useAppearance } from '../stores/appearance';
 import { complementaryColor, inkFor } from '../lib/accent';
 import { ResettableRange } from '../components/ResettableRange';
-import { useWarmPadWaveforms } from '../mobile/waveforms';
+import { findTransientCues, useWarmPadWaveforms } from '../mobile/waveforms';
 import { MediaImportPanel, type MediaRequest } from '../components/MediaImportPanel';
 import { useRecording, useRecordingStatus } from '../mobile/audioRouting';
 import { recordingMidiSuspended } from '../mobile/recordingMidiGuard';
 import { CompressorControls } from '../components/CompressorControls';
 import { changeLooper, hasPadLooper, pressLooper, releaseLooper, useLooperStatus, usePadLoopers, type PadLoop } from '../mobile/padLoopers';
+import { useEditHistory } from '../mobile/editHistory';
 const EMPTY_LOOPERS:Record<string,PadLoop>={};
 let keyboardLooperSequence=0;
 
@@ -104,6 +105,7 @@ export default function Cues() {
   const speedMode = usePlayer((s) => s.speedMode);
   const tuning = usePlayer((s) => s.tuning);
   const duration = usePlayer((s) => s.duration);
+  const playStatus = usePlayer((s) => s.status);
   const cues = useCueStore((s) => s.cues);
   const bank = useCueStore((s) => s.bank);
   const samples = usePadSamples(s => s.samples);
@@ -133,6 +135,8 @@ export default function Cues() {
   const [rearranging,setRearranging]=useState(false),[dragPad,setDragPad]=useState<number|null>(null),[dropPad,setDropPad]=useState<number|null>(null);
   const [arrangementRevision,setArrangementRevision]=useState(0);
   const [contentBusy,setContentBusy]=useState(false),contentWorking=useRef(false);
+  const [randomBusy,setRandomBusy]=useState(false),randomRequest=useRef<symbol|null>(null);
+  const historyBusy=useEditHistory(s=>s.busy);
   const arrangement=padArrangement(mapping.id,bank,mapping.padToNote.length);
   const arrangeActive=useRef(false),dragging=useRef<number|null>(null),dropTarget=useRef<number|null>(null);
   const activePointers=useRef(new Set<number>());
@@ -187,6 +191,7 @@ export default function Cues() {
     return()=>{window.removeEventListener('plugin-preferences-changed',refresh);window.removeEventListener('beatmaker-pad',padActivity);window.removeEventListener('keydown',keyActivity,true);cancelArrangeCandidate();};
   },[]);
   useEffect(()=>{finishArrange();cancelArrangeCandidate();activePointers.current.clear();deferredMarks.current.clear();releasePointerPadHolds();setFinePad(pad=>Math.min(pad,mapping.padToNote.length));},[track?.id,bank,mapping.id,fineEdit]);
+  useEffect(()=>()=>{randomRequest.current=null;},[]);
   useEffect(()=>{
     if(!fineEdit)return;
     const selectMidiPad=(event:Event)=>{const data=(event as CustomEvent).detail;
@@ -227,6 +232,37 @@ export default function Cues() {
       else store.setCue(pad, position);
     }).catch(() => {});
   }, []);
+
+  const freeCuePads = arrangement.filter(pad => !samples[`${bank}:${pad}`] && !loopers[`${bank}:${pad}`]);
+  const canRandomize = !!track && loopState.song === track.id && duration > 0 &&
+    (playStatus === "playing" || playStatus === "paused") &&
+    !!freeCuePads.length && !rearranging && !sampleEdit && !looperEdit && !sampleBusy && !contentBusy && !historyBusy;
+  const randomizeCues = async () => {
+    if (!canRandomize || !track || randomRequest.current) return;
+    const start = useCueStore.getState();
+    if (start.trackId !== track.id || start.bank !== bank) return;
+    const request = Symbol(), originalMapping = mapping.id;
+    randomRequest.current = request;
+    setRandomBusy(true);
+    const unchanged = () => {
+      const current = useCueStore.getState();
+      return randomRequest.current === request && selectCurrent(usePlayer.getState())?.id === start.trackId &&
+        current.trackId === start.trackId && current.bank === start.bank && current.cues === start.cues &&
+        originalMapping === readControllerPreset().id && !arrangeActive.current && !contentWorking.current &&
+        !useEditHistory.getState().busy;
+    };
+    try {
+      const positions = await findTransientCues(track.id, freeCuePads.length);
+      if (!unchanged()) return;
+      if (!positions.length) { toast(t.cues.noTransients); return; }
+      const count = useCueStore.getState().distributeCues(freeCuePads, positions, t.cues.randomCues);
+      if (count) toast(t.cues.randomCueCount(count, bank));
+    } catch {
+      if (unchanged()) toast(t.cues.transientAnalysisFailed, "error");
+    } finally {
+      if (randomRequest.current === request) { randomRequest.current = null; setRandomBusy(false); }
+    }
+  };
 
   useEffect(()=>{
     const heldLoopers=new Map<string,{bank:string;pad:number;gestureId:string}>();
@@ -431,12 +467,19 @@ export default function Cues() {
     up(pad,cancelled);
   };
   const fineButton=<button type="button" aria-label="Fine waveform edit" aria-pressed={fineEdit} title="Expand waveform" className={cn('cue-fine-toggle grid size-8 shrink-0 place-items-center rounded-full',fineEdit?'bg-accent text-accent-ink':'bg-surface-3 text-fg-2')} onClick={()=>{setFineEdit(on=>!on);if(!fineEdit){setSampleEdit(false);setFinePad(feedback.active?Number(feedback.active.slice(2))||1:1);}}}><ArrowsOutSimpleIcon size={16}/></button>;
+  const randomButton=<button type="button" aria-label={t.cues.randomCues} aria-busy={randomBusy}
+    title={randomBusy ? t.cues.findingTransients : t.cues.randomCuesHint}
+    disabled={!canRandomize || randomBusy}
+    className="cue-random grid size-8 shrink-0 touch-manipulation place-items-center rounded-full bg-surface-3 text-fg-2 enabled:hover:text-accent-text disabled:opacity-40"
+    onClick={() => void randomizeCues()}>
+    {randomBusy ? <SpinnerGapIcon aria-hidden="true" size={17} className="motion-safe:animate-spin"/> : <DiceFiveIcon aria-hidden="true" size={17}/>}
+  </button>;
   const arrangeButtons=<span className="flex items-center gap-1"><button type="button" disabled={contentBusy} aria-label="Finish rearranging pads" className="cue-arrange-done flex h-8 items-center gap-1 rounded-full bg-accent px-2 text-xs text-accent-ink" onClick={finishArrange}><CheckIcon size={15}/>Done</button></span>;
 
   return (
     <div className="cue-workspace pb-8" style={{'--cue-looper-color':loopColor,'--cue-looper-ink':inkFor(loopColor)} as CSSProperties} onContextMenu={event=>{if(!(event.target instanceof Element&&event.target.closest('input,textarea,[contenteditable="true"]')))event.preventDefault();}}>
       <PageHeader alwaysSettings title={t.cues.title} actions={<>
-        {short&&padLayoutEnabled&&<span className="cue-header-fine hidden">{rearranging?arrangeButtons:fineButton}</span>}
+        {short&&padLayoutEnabled&&<span className="cue-header-fine hidden items-center gap-1">{rearranging?arrangeButtons:<>{fineButton}{randomButton}</>}</span>}
         {short&&<button type="button" className="cue-header-mark hidden rounded-full bg-accent px-2 text-xs font-semibold text-accent-ink" disabled={nextPad==null} aria-label={nextPad==null?t.cues.bankFull:t.cues.markNext(nextPad)} onPointerDown={event=>{if(event.button===0)mark(null);}} onClick={event=>{if(event.detail===0)mark(null);}}>{nextSlot?`${t.cues.mark} ${nextSlot.bank}${nextSlot.pad}`:t.cues.mark}</button>}
         <button type="button" className="cue-queue-toggle inline-flex h-8 items-center gap-1 rounded-full bg-surface-2 px-2.5 text-xs" aria-label="Toggle playlist" aria-expanded={queueOpen} onClick={()=>setQueuePreference(!queueOpen)}><QueueIcon size={17}/><span className="max-sm:hidden">Playlist</span></button>
         {!padLayoutEnabled&&<Link to="/library" className="cue-library-back inline-flex h-8 items-center gap-1 rounded-full bg-surface-2 px-2.5 text-xs font-medium" aria-label={`${t.common.back}: ${t.nav.library}`}><ArrowLeftIcon size={14}/>{t.nav.library}</Link>}
@@ -450,7 +493,7 @@ export default function Cues() {
               <Artwork src={track?.thumb} fallback={track?.art} className="cue-artwork size-12 rounded-[10px]" />
                <CueTrackLabel track={track} padLayoutEnabled={padLayoutEnabled} />
               <div className={padLayoutEnabled?'cue-mark-actions':undefined}>
-              {padLayoutEnabled&&!rearranging&&fineButton}
+               {padLayoutEnabled&&!rearranging&&<>{fineButton}{randomButton}</>}
               <button
                 type="button"
                 disabled={nextPad == null}

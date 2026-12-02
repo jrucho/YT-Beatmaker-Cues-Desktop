@@ -3,6 +3,20 @@ import type { Track } from '../lib/types';
 import { useCueStore } from './cueStore';
 import { usePadSamples, type PadSample } from './padSamples';
 
+/** Native PCM analysis is separate from the lossy overview drawn on screen. */
+export async function findTransientCues(trackId: string, count: number): Promise<number[]> {
+  const invoke = (window as unknown as {
+    __pluginInvoke?: (name: string, request: { trackId: string; count: number }) => Promise<{ trackId: string; positions: number[] }>;
+  }).__pluginInvoke;
+  if (!invoke) throw new Error("No native waveform reader");
+  const result = await invoke("transientCues", { trackId, count });
+  if (result?.trackId !== trackId || !Array.isArray(result.positions) || result.positions.length > count ||
+      result.positions.some((value, i, sorted) => !Number.isFinite(value) || value < 0 || (i > 0 && sorted[i - 1] >= value))) {
+    throw new Error("Invalid waveform analysis");
+  }
+  return result.positions;
+}
+
 export interface WaveformSource { trackId?: string; sample?: boolean; bank: string; pad: number; path?: string; duration: number; peaks?: number[] }
 interface Peaks { peaks: number[]; duration: number; progress?: number; path?: string }
 interface Job { key: string; source: WaveformSource; from: number; to: number; relevant?: () => boolean; resolve(): void }

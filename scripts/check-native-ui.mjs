@@ -58,9 +58,10 @@ async function checkKeyboardLoopers(page,edition){
 }
 
 const root=process.cwd(),web=path.resolve(process.env.NATIVE_UI_WEB_DIR||'plugin/build-web');
+const randomCuesOnly=process.argv.includes('--random-cues');
 const libraryOnly=process.argv.includes('--native-library')||process.argv.includes('--ios-library');
 const legacyIosPreview=process.argv.includes('--ios-preview');
-const iosPreview=libraryOnly||legacyIosPreview||process.argv.includes('--features');
+const iosPreview=randomCuesOnly||libraryOnly||legacyIosPreview||process.argv.includes('--features');
 const fixturePlatform=process.argv.find(value=>value.startsWith('--platform='))?.slice(11)||((libraryOnly||legacyIosPreview)?'ios':'desktop');
 const microphoneName=fixturePlatform==='ios'?'iPhone microphone':'Built-in microphone',speakerName=fixturePlatform==='ios'?'iPhone speaker':'Device speaker';
 const html=await readFile(path.join(web,'index.html'),'utf8');
@@ -165,8 +166,14 @@ const server=createServer(async(req,res)=>{
           }
           else if(name==='midiOptions'){Object.assign(f.midiOptions??={},request);if('suspendPadActions' in request)(f.midiGuardCalls??=[]).push(request.suspendPadActions);}
           else if(name==='waveform'){f.waveformRequests=(f.waveformRequests||0)+1;result={trackId:f.staleWaveformTrack||loopSong(),ready:true,peaks:Array(1024).fill(.5),progress:1};}
-          else if(name==='waveformRegion'){f.regionRequests.push(request);result={peaks:Array.from({length:1024},(_,i)=>.2+(i%19)/25),from:request.from,to:request.to,duration:request.sample ? 0.5 : 60};}
-          else if(name==='cachedTrack')result={...tracks.find(t=>t.id===request),...f.localMedia.find(t=>t.id===request),url:'beatmaker-local://'+request,mime:'audio/wav',duration:60};
+           else if(name==='waveformRegion'){f.regionRequests.push(request);result={peaks:Array.from({length:1024},(_,i)=>.2+(i%19)/25),from:request.from,to:request.to,duration:request.sample ? 0.5 : 60};}
+           else if(name==='transientCues'){
+             (f.transientRequests??=[]).push(request);
+             result={trackId:request.trackId,positions:f.transientPositions??Array.from({length:request.count},(_,i)=>1.003+i*1.523)};
+             if(f.holdTransients){f.finishTransients=()=>{delete f.finishTransients;emit('__juce__complete',{promiseId:resultId,result});};return;}
+           }
+           else if(name==='syncCues')f.syncedCues=request;
+           else if(name==='cachedTrack')result={...tracks.find(t=>t.id===request),...f.localMedia.find(t=>t.id===request),url:'beatmaker-local://'+request,mime:'audio/wav',duration:60};
           else if(name==='audio'){
             if(request.cmd==='navigate'){const old=loopSong(),index=request.action==='next'?f.queue.index+1:request.action==='previous'?Math.max(0,f.queue.index-1):request.index;if(index>=0&&index<f.queue.tracks.length){f.queue.index=index;f.position=0;f.playing=f.ready=true;for(const pad of f.loopSongs[old]||[])if(pad.mode)stopLoop(pad);saveLoops();const track=f.queue.tracks[index],payload={sourceId:f.sourceId,queueIndex:index,trackId:track.id,position:0,duration:60,buffered:60,ready:true,playing:true,url:'beatmaker-local://'+track.id,loop:track.loop};setTimeout(()=>emit('pluginAudio',{event:'track',payload}),0);result={accepted:true};}else result={accepted:false};}
             if(request.cmd==='load'){const previous=loopSong();f.sourceId=request.sourceId;f.queue=request.queue;f.ready=!!request.url;f.position=request.startAt||0;if(!request.url)f.playing=false;if(previous!==loopSong()){for(const pad of f.loopSongs[previous]||[])if(pad.mode)stopLoop(pad);saveLoops();}}
@@ -200,7 +207,94 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 let browser;
 try{
   browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH}:{})});
-  if(libraryOnly){
+  if(randomCuesOnly){
+    const page=await browser.newPage({viewport:{width:393,height:852},hasTouch:fixturePlatform!=='desktop'});
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(`http://127.0.0.1:${server.address().port}/cues${fixturePlatform==='desktop'?'?hosted=1':''}`);
+    const roll=page.getByRole('button',{name:'Random cues',exact:true});
+    await roll.waitFor();
+    assert(await roll.isDisabled(),'Random cues should require a loaded song');
+    await page.evaluate(()=>{
+      const f=window.__uiFixture,s=window.__pluginStores;
+      const [track]=f.tracks;
+      f.padSamples=[{bank:'A',pad:2,name:'Saved kick',duration:.5,ready:true,path:'/fixture/kick.wav',start:.05}];
+      window.dispatchEvent(new CustomEvent('plugin-pad-samples',{detail:f.padSamples}));
+      f.loopSongs[track.id]=[{bank:'A',pad:3,mode:0,duration:0,length:0,layers:0,undone:false,count:0,events:[]}];
+      ++f.loopRevision;
+      s.player.getState().playList(f.tracks,0);
+    });
+    await page.locator('.cue-pad[data-pad-number="2"][data-pad-kind="sample"]').waitFor();
+    await page.locator('.cue-pad[data-pad-number="3"][data-pad-kind="looper"]').waitFor();
+    await page.waitForFunction(()=>window.__pluginStores.player.getState().status==='playing'&&!!window.__pluginStores.cues.getState().trackId);
+    await page.evaluate(()=>{
+      const cues=window.__pluginStores.cues.getState();
+      cues.setCue(1,11.25);cues.setCue(9,29.2,'B');
+    });
+    const bank=()=>page.evaluate(()=>window.__pluginStores.cues.getState().cues);
+    const placement=async(compact)=>{
+      const nodes=await page.evaluate(compact=>{
+        const controls=document.querySelector(compact?'.cue-header-fine':'.cue-mark-actions');
+        const mark=document.querySelector(compact?'.cue-header-mark':'.cue-mark');
+        return [controls.querySelector('.cue-fine-toggle'),controls.querySelector('.cue-random'),mark]
+          .map(node=>{const box=node.getBoundingClientRect();return {left:box.left,right:box.right,width:box.width,visible:box.left>=0&&box.right<=innerWidth};});
+      },compact);
+      assert(nodes.every(node=>node.width>20&&node.visible)&&nodes[0].right<=nodes[1].left&&nodes[1].right<=nodes[2].left+1,
+        `Zoom, dice and Mark must stay in order and visible: ${JSON.stringify(nodes)}`);
+    };
+    await placement(false);
+    const original=await bank();
+    const playbackBefore=await page.evaluate(()=>window.__uiFixture.position);
+    await roll.click();
+    await page.waitForFunction(()=>Object.keys(window.__pluginStores.cues.getState().cues).length===14);
+    const randomized=await bank();
+    assert.equal(randomized[1],1.003);
+    assert.equal(randomized[2],undefined);
+    assert.equal(randomized[3],undefined);
+    assert.deepEqual(await page.evaluate(()=>window.__uiFixture.transientRequests),[{trackId:'ui000000000',count:14}]);
+    await page.waitForFunction(()=>Object.keys(window.__uiFixture.syncedCues?.cues?.A??{}).length===14);
+    assert.deepEqual(await page.evaluate(()=>{
+      const f=window.__uiFixture;return [f.padSamples[0].start,f.loopSongs.ui000000000[0].pad,f.syncedCues.cues.B[9],f.cueTriggers,f.position];
+    }),[.05,3,29.2,0,playbackBefore],'The roll must not replace samples/loopers, touch bank B or seek playback');
+    await page.getByRole('button',{name:'Undo edit',exact:true}).click();
+    assert.deepEqual(await bank(),original,'A whole roll must undo in one step');
+    await page.getByRole('button',{name:'Redo edit',exact:true}).click();
+    assert.deepEqual(await bank(),randomized);
+    await page.evaluate(()=>{window.__uiFixture.transientPositions=[];});
+    await roll.click();
+    await page.getByText('No clean transients found. Your cues are unchanged.',{exact:true}).waitFor();
+    assert.deepEqual(await bank(),randomized);
+
+    const beginSlowRoll=async()=>{
+      await page.evaluate(()=>{window.__uiFixture.transientPositions=[2.001,3.005];window.__uiFixture.holdTransients=true;});
+      await roll.click();
+      await page.waitForFunction(()=>!!window.__uiFixture.finishTransients);
+      assert(await roll.isDisabled());
+    };
+    const finishSlowRoll=async()=>{
+      await page.evaluate(()=>window.__uiFixture.finishTransients());
+      await page.waitForFunction(()=>document.querySelector('.cue-transport .cue-random').getAttribute('aria-busy')==='false');
+    };
+    await beginSlowRoll();
+    await page.evaluate(()=>window.__pluginStores.cues.getState().setBank('B'));
+    await finishSlowRoll();
+    assert.deepEqual(await bank(),{9:29.2},'Late analysis must not change a different bank');
+    await page.evaluate(()=>window.__pluginStores.cues.getState().setBank('A'));
+    assert.deepEqual(await bank(),randomized,'A late roll must also leave the original bank alone');
+
+    await beginSlowRoll();
+    await page.evaluate(()=>{
+      const {player}=window.__pluginStores;player.getState().playList(window.__uiFixture.tracks,1);
+    });
+    await page.waitForFunction(()=>window.__pluginStores.cues.getState().trackId==='ui000000001');
+    await finishSlowRoll();
+    assert.deepEqual(await bank(),{},'Late analysis must not change a different song');
+    assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem('musike:cues:v1')).ui000000000.A),randomized);
+    await page.setViewportSize({width:568,height:320});
+    await page.waitForFunction(()=>document.querySelector('.cue-header-fine .cue-random')?.getBoundingClientRect().width>0);
+    await placement(true);
+    assert.deepEqual(errors,[]);
+    console.log(`PASS: ${fixturePlatform} random-cue placement, native cue sync, protected pads, single-step undo, silent audio, stale responses and compact toolbar.`);
+  }else if(libraryOnly){
     const origin=`http://127.0.0.1:${server.address().port}`;
     const page=await browser.newPage({viewport:{width:393,height:852},hasTouch:true});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));

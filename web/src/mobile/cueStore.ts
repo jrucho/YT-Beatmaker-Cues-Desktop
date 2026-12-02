@@ -80,6 +80,7 @@ interface CueState {
   setTrack: (trackId: string | null) => void;
   setBank: (bank: string) => void;
   setCue: (pad: number, seconds: number, targetBank?: string) => void;
+  distributeCues: (pads: readonly number[], positions: readonly number[], label: string) => number;
   setNextCue: (seconds: number) => void;
   nextSlot: () => { bank: string; pad: number } | null;
   clearCue: (pad: number) => void;
@@ -114,6 +115,24 @@ export const useCueStore = create<CueState>((set, get) => ({
     writeAll(all);
     if (bank === get().bank) set({ cues: next });
     bankHistory(trackId, bank, cues, next, `cue ${bank}${pad}`, pad);
+  },
+
+  distributeCues: (pads, positions, label) => {
+    const { trackId, bank, cues } = get();
+    if (!trackId) return 0;
+    const available = [...new Set(pads)].filter(pad => Number.isInteger(pad) && pad >= 1 && pad <= CUE_PAD_COUNT &&
+      !hasPadSample(bank, pad) && !hasPadLooper(bank, pad, trackId));
+    const times = [...new Set(positions)].filter(time => Number.isFinite(time) && time >= 0);
+    const next = { ...cues };
+    let changed = 0;
+    for (let i = 0; i < Math.min(available.length, times.length); ++i) {
+      if (next[available[i]] !== times[i]) ++changed;
+      next[available[i]] = times[i];
+    }
+    if (!changed) return 0;
+    applyBankEdit(trackId, bank, next);
+    bankHistory(trackId, bank, cues, next, label);
+    return changed;
   },
 
   nextSlot: () => {

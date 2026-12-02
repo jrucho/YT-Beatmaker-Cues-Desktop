@@ -7,10 +7,13 @@ import path from 'node:path';
 const directory = path.resolve(process.argv[2] || 'release-final');
 const {version} = JSON.parse(readFileSync('package.json', 'utf8'));
 const manifest = JSON.parse(readFileSync(path.join(directory, `Release-Build-${version}.json`), 'utf8'));
-const publishStable = process.argv.includes('--publish-stable-108');
+const requested = process.argv.find(arg => arg.startsWith('--publish-stable='));
+const stableVersion = requested?.split('=')[1] ?? (process.argv.includes('--publish-stable-108') ? '1.0.8' : undefined);
+const publishStable = stableVersion !== undefined;
 if (publishStable) {
   assert.equal(manifest.scope, 'native-and-desktop');
-  assert.equal(version, '1.0.8');
+  assert(['1.0.8', '1.0.9'].includes(stableVersion), 'Unsupported stable release');
+  assert.equal(version, stableVersion);
   assert.equal(process.env.GITHUB_REF, `refs/heads/release/${version}`);
   assert.equal(process.env.GITHUB_REPOSITORY, 'jrucho/YT-Beatmaker-Cues-Desktop');
 }
@@ -29,11 +32,18 @@ assert.deepEqual(readdirSync(directory).sort(), [...allowed].sort(), 'Unexpected
 const tag = `v${version}`;
 const repo = process.env.GITHUB_REPOSITORY || 'jrucho/YT-Beatmaker-Cues-Desktop';
 const gh = args => execFileSync('gh', [...args, '--repo', repo], {encoding: 'utf8'});
+const api = args => execFileSync('gh', ['api', ...args], {encoding: 'utf8'}).trim();
+const priorAssets = () => ['v1.0.7', 'v1.0.8'].map(oldTag => ({
+  tag: api([`repos/${repo}/git/ref/tags/${oldTag}`, '--jq', '.object.sha']),
+  assets: JSON.parse(gh(['release', 'view', oldTag, '--json', 'assets'])).assets
+    .map(({name, id, digest, size}) => ({name, id, digest, size})).sort((a, b) => a.name.localeCompare(b.name)),
+}));
 const verifyBranchHead = () => {
-  const branch = execFileSync('gh', ['api', `repos/${repo}/git/ref/heads/release/${version}`, '--jq', '.object.sha'], {encoding: 'utf8'}).trim();
+  const branch = api([`repos/${repo}/git/ref/heads/release/${version}`, '--jq', '.object.sha']);
   assert.equal(branch, sha, 'A newer release-branch commit superseded this build');
 };
 if (publishStable) verifyBranchHead();
+const older = stableVersion === '1.0.9' ? priorAssets() : null;
 const reference = spawnSync('gh', ['api', `repos/${repo}/git/ref/tags/${tag}`], {encoding: 'utf8'});
 if (reference.status === 0) {
   let object = JSON.parse(reference.stdout).object;
@@ -58,6 +68,8 @@ if (publishStable) {
   assert.equal(published.tagName, tag);
   assert.equal(published.isDraft, false);
   assert.equal(published.isPrerelease, false);
+  assert.equal(api([`repos/${repo}/releases/latest`, '--jq', '.tag_name']), tag);
+  if (older) assert.deepEqual(priorAssets(), older, 'Older tags or assets changed');
   console.log(`Published verified release: ${published.url}`);
 } else {
   console.log(`Verified draft only: ${result.url}`);

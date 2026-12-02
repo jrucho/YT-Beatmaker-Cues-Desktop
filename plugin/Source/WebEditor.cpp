@@ -228,6 +228,17 @@ juce::WebBrowserComponent::Options MobileWebEditor::options() {
         .withNativeFunction("loadDiagnostics",[this](const auto&,auto complete){complete(engine.loadDiagnostics());})
         .withNativeFunction("waveform",[this](const auto& args,auto complete){complete(engine.waveformSnapshot(args.isEmpty()?juce::String{}:args[0]["trackId"].toString()));})
         .withNativeFunction("waveformRegion",[this](const auto& args,auto complete){const auto request=args[0];storageTask([this,request]{return engine.waveformRegion(request);},std::move(complete));})
+        .withNativeFunction("transientCues",[this](const auto& args,auto complete){
+            if (engine.backgroundPlayback.load() || uiStateIsStale()) { complete(failure("Song changed")); return; }
+            const auto request=args.isEmpty()?juce::var{}:args[0];const auto cancel=cancelled;
+            const int generation=engine.audioGeneration(),source=sourceId;
+            storageTask([this,request,cancel,generation]{return engine.transientCues(request,generation,[cancel]{return cancel->load();});},
+                [this,complete=std::move(complete),generation,source](juce::var result){
+                    // The source can advance after the worker schedules its reply.
+                    complete(source==sourceId&&generation==engine.audioGeneration()&&!engine.backgroundPlayback.load()&&!uiStateIsStale()
+                        ? result : failure("Song changed"));
+                },true);
+        })
         .withNativeFunction("padSamples",[this](const auto&,auto complete){complete(engine.padSamples());})
         .withNativeFunction("remapPadSamples",[this](const auto& args,auto complete){const auto mappings=args.isEmpty()?juce::var{}:args[0];storageTask([this,mappings]{return engine.remapPadSamples(mappings);},std::move(complete));})
         .withNativeFunction("padSample",[this](const auto& args,auto complete){

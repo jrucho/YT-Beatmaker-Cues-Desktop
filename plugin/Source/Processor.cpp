@@ -2,6 +2,7 @@
 #include "Editor.h"
 #include "WebEditor.h"
 #include "TrackResolver.h"
+#include "TransientCues.h"
 #if JUCE_MAC || JUCE_IOS
 #include "AppleHttp.h"
 #endif
@@ -754,6 +755,7 @@ void CueProcessor::publish(std::unique_ptr<Sample> sample, int generation, bool 
         restorePosition.store(0); loopIn.store(-1); loopOut.store(-1); loopEnabled.store(false);
     }
     samplePath = sample->path;
+    publishedSongGeneration = generation;
     status = samplePath == "demo:" ? "Demo loaded · 60 seconds" : juce::File(samplePath).getFileName();
     auto* pointer = sample.get();
     retained.push_back(std::move(sample));
@@ -1439,6 +1441,60 @@ juce::var CueProcessor::waveformRegion(const juce::var& request){
         for(int i=0;i<count;++i){const auto bin=(size_t)juce::jmin((juce::int64)bins-1,(offset+i-first)*bins/juce::jmax((juce::int64)1,last-first));for(int c=0;c<chunk.getNumChannels();++c)values[bin]=juce::jmax(values[bin],std::abs(chunk.getSample(c,i)));}offset+=count;}
     juce::Array<juce::var> peaks;for(float value:values)peaks.add(value);auto* result=new juce::DynamicObject;
     result->setProperty("peaks",peaks);result->setProperty("from",from);result->setProperty("to",to);result->setProperty("duration",reader->lengthInSamples/reader->sampleRate);return juce::var(result);
+}
+
+juce::var CueProcessor::transientCues(const juce::var& request, int generation, const std::function<bool()>& cancelled) {
+    const auto id = request["trackId"].toString();
+    const auto count = request["count"];
+    const double desired = (double)count;
+    if (id.isEmpty() || !(count.isInt() || count.isDouble()) || !std::isfinite(desired) ||
+        desired < 1 || desired > 16 || desired != std::floor(desired))
+        throw std::runtime_error("Invalid random cue request");
+    const auto obsolete = [&] {
+        return stopQueue.load() || backgroundPlayback.load() || audioGeneration() != generation || (cancelled && cancelled());
+    };
+    const auto activePath = [&]() -> juce::String {
+        const std::lock_guard<std::mutex> lock(metadataMutex);
+        if (audioGeneration() != generation || publishedSongGeneration != generation ||
+            !ready.load() || nativeAdvancing.load() || !published.load()) return {};
+        const auto tracks = nativeQueue["tracks"];
+        const int index = nativeIndex.load();
+        const auto track = tracks.isArray() && index >= 0 && index < tracks.size() ? tracks[index]["id"].toString() : samplePath;
+        return track == id ? samplePath : juce::String{};
+    };
+    const auto path = activePath();
+    if (obsolete() || path.isEmpty()) throw std::runtime_error("Song changed");
+    std::unique_lock<std::mutex> lock(transientCueMutex, std::try_to_lock);
+    if (!lock.owns_lock()) throw std::runtime_error("Transients are already being analyzed");
+    if (analyzedCueGeneration != generation || analyzedCuePath != path) {
+        if (!juce::File::isAbsolutePath(path)) throw std::runtime_error("Cannot read the song waveform");
+        juce::AudioFormatManager formats;
+        formats.registerBasicFormats();
+        juce::String error;
+        auto reader = mediaReader(formats, juce::File(path), error, obsolete);
+        if (!reader || reader->numChannels == 0) throw std::runtime_error("Cannot read the song waveform");
+        beatmaker::TransientCues analysis(reader->sampleRate, reader->lengthInSamples);
+        juce::AudioBuffer<float> pcm(juce::jmin(2, (int)reader->numChannels), 32768);
+        const bool stereo = pcm.getNumChannels() == 2;
+        for (juce::int64 offset = 0; offset < reader->lengthInSamples;) {
+            if (obsolete()) throw std::runtime_error("Song changed");
+            const int count = (int)juce::jmin((juce::int64)pcm.getNumSamples(), reader->lengthInSamples - offset);
+            if (!reader->read(&pcm, 0, count, offset, true, stereo))
+                throw std::runtime_error("Cannot read the song waveform");
+            analysis.push(pcm.getReadPointer(0), stereo ? pcm.getReadPointer(1) : nullptr, count);
+            offset += count;
+        }
+        if (obsolete()) throw std::runtime_error("Song changed");
+        analyzedCuePositions = analysis.positions();
+        analyzedCueGeneration = generation;
+        analyzedCuePath = path;
+    }
+    if (obsolete() || activePath() != path)
+        throw std::runtime_error("Song changed");
+    juce::Array<juce::var> positions;
+    for (const double cue : beatmaker::pickTransientCues(analyzedCuePositions, (size_t)desired, std::random_device{}()))
+        positions.add(cue);
+    return waveformObject({{"trackId", id}, {"positions", std::move(positions)}});
 }
 
 void CueProcessor::restorePadSamples(const juce::var& saved){

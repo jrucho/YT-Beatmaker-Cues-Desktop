@@ -1,8 +1,8 @@
-name: Beatmaker Cues 1.0.8 release
+name: Beatmaker Cues stable release
 
 on:
   push:
-    branches: ['release/1.0.8', 'release/1.0.8-r2']
+    branches: ['release/1.0.8', 'release/1.0.8-r2', 'release/1.0.9']
 
 permissions:
   contents: read
@@ -144,9 +144,12 @@ jobs:
           pnpm exec playwright install --with-deps chromium
           node scripts/check-playlist-loading.mjs
           node --import ./server/node_modules/tsx/dist/loader.mjs scripts/check-catalog-search.mjs
-          for platform in ios android desktop; do
-            node scripts/check-native-ui.mjs --native-library --platform="$platform"
-          done
+           for platform in ios android desktop; do
+             node scripts/check-native-ui.mjs --native-library --platform="$platform"
+             if [ "$version" = "1.0.9" ]; then
+               node scripts/check-native-ui.mjs --random-cues --platform="$platform"
+             fi
+           done
           node scripts/check-native-ui.mjs --features --platform=desktop
       - uses: actions/upload-artifact@v7
         with:
@@ -159,7 +162,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.repository == 'jrucho/YT-Beatmaker-Cues-Desktop' && (github.ref == 'refs/heads/release/1.0.8' || github.ref == 'refs/heads/release/1.0.8-r2')
+    if: github.repository == 'jrucho/YT-Beatmaker-Cues-Desktop' && (github.ref == 'refs/heads/release/1.0.9' || github.ref == 'refs/heads/release/1.0.8' || github.ref == 'refs/heads/release/1.0.8-r2')
     needs: [desktop, native, source-and-ui]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -171,7 +174,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v5
-        if: github.ref == 'refs/heads/release/1.0.8'
+        if: github.ref != 'refs/heads/release/1.0.8-r2'
         with:
           node-version: 24
           package-manager-cache: false
@@ -179,12 +182,14 @@ jobs:
         with:
           path: release-staging
       - name: Verify binaries, signatures, source provenance and upload inventory
-        run: python3 scripts/prepare-release-1.0.8.py release-staging release-final
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
+          python3 scripts/prepare-combined-release.py --version "$version" release-staging release-final
       - name: Verify the GitHub draft, then publish the new version
-        if: github.ref == 'refs/heads/release/1.0.8'
+        if: github.ref == 'refs/heads/release/1.0.9' || github.ref == 'refs/heads/release/1.0.8'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/create-release-draft.mjs release-final --publish-stable-108
+        run: node scripts/create-release-draft.mjs release-final --publish-stable=${GITHUB_REF_NAME#release/}
       - name: Upload and verify the updated 1.0.8 downloads without replacing originals
         if: github.ref == 'refs/heads/release/1.0.8-r2'
         env:

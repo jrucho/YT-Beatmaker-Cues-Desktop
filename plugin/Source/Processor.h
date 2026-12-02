@@ -7,6 +7,7 @@
 #include <thread>
 #include <functional>
 #include <optional>
+#include <vector>
 #include <signalsmith-stretch/signalsmith-stretch.h>
 #include "LibraryStore.h"
 #include "PagedAudio.h"
@@ -109,6 +110,7 @@ public:
     juce::var restorePadSample(int bank,int pad,const juce::var& descriptor);
     juce::var remapPadSamples(const juce::var& mappings);
     juce::var waveformRegion(const juce::var&);
+    juce::var transientCues(const juce::var&, int generation, const std::function<bool()>& cancelled);
     juce::var padSamples() const {return padSampler.snapshot();}
     bool hasPadSample(int bank,int pad) const {return bank>=0&&bank<10&&pad>=0&&pad<16&&padSampler.assigned(bank*16+pad);}
     std::atomic<int>& padSampleRevision() {return padSampler.revision;}
@@ -189,6 +191,10 @@ public:
     std::atomic<int> editorWidth{0},editorHeight{0};
 
 private:
+    std::mutex transientCueMutex;
+    int analyzedCueGeneration = -1;
+    juce::String analyzedCuePath;
+    std::vector<double> analyzedCuePositions;
     void execute(const Command&);
     void hit(int bank, int pad, bool replace, float velocity);
     void jump(double seconds, float velocity);
@@ -247,6 +253,7 @@ private:
     std::vector<std::unique_ptr<Sample>> retained;
     mutable std::mutex metadataMutex;
     juce::String status{"Load audio or press Demo to begin"}, samplePath;
+    int publishedSongGeneration = -1;
     juce::String webState{"{}"}, webTrack;
     juce::String legacyState;
     juce::String sessionId;

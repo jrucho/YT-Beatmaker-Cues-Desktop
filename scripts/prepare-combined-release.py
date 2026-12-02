@@ -1,4 +1,4 @@
-"""Stage the native and version-aligned desktop releases from verified CI assets."""
+"""Stage a combined native and version-aligned studio release from verified assets."""
 import argparse
 import json
 from pathlib import Path, PurePosixPath
@@ -27,13 +27,14 @@ def safe_entry(name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version', required=True, choices=['1.0.8', '1.0.9'])
     parser.add_argument('artifacts', type=Path)
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     version = json.loads((root / 'package.json').read_text())['version']
-    if version != '1.0.8' or args.output.exists():
-        raise RuntimeError('Expected a fresh output directory for the 1.0.8 release')
+    if version != args.version or args.output.exists():
+        raise RuntimeError(f'Expected a fresh output directory for the {args.version} release')
     sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
     if subprocess.check_output(['git', 'status', '--porcelain'], cwd=root, text=True).strip():
         raise RuntimeError('Stage from the exact clean CI commit')
@@ -96,6 +97,8 @@ def main():
           f'Beatmaker-Cues-Plugin-Source-{version}.zip'])
 
     baseline = json.loads((root / 'desktop/release-baseline.json').read_text())
+    if version == '1.0.9' and baseline['baselineCommit'] != '17369802b77973b074e30c1f3b8df1745bc40720':
+        raise RuntimeError('1.0.9 studio must use the exact shipped 1.0.8-r2 studio source')
     patch_scope = dict(desktopOriginalBaselineCommit=baseline['originalBaselineCommit'],
                        desktopFeatureFiles=baseline['featureFiles']) if 'originalBaselineCommit' in baseline else {}
     studio_source = f'Beatmaker-Cues-Desktop-Source-{version}.zip'
@@ -190,7 +193,7 @@ def main():
     notes = root / f'docs/release-{version}-notes.md'
     shutil.copy2(notes, args.output / f'Release-Notes-{version}.md')
     record = dict(version=version, sourceCommit=sha, scope='native-and-desktop', workingTreeDirty=False,
-                  runURL=builds[f'AUv3-Build-{version}.json'].get('runURL'), builds=builds,
+                  runURL=builds[f'Plugin-Build-{version}-macOS-universal.json'].get('runURL'), builds=builds,
                   nativeUIArchiveSha256=digest(root / 'plugin/Assets/mobile-ui.zip'),
                   assets={name: digest(file) for name, file in files.items()})
     (args.output / f'Release-Build-{version}.json').write_text(json.dumps(record, indent=2) + '\n')

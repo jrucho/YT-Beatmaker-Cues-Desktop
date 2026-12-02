@@ -1,5 +1,5 @@
 {
-  "version": "1.0.8",
+  "version": "1.0.9",
   "baselineVersion": "1.0.6",
   "baselineCommit": "17369802b77973b074e30c1f3b8df1745bc40720",
   "originalBaselineCommit": "a7e5a2034cbf3a36a9c01e67b389b41e4d54537d",
@@ -21,5 +21,5 @@
     "web/src/lib/apiTypes.ts",
     "web/src/views/Home.tsx"
   ],
-  "description": "Full Electron studio release: keep the original studio baseline and add only the 1.0.8 revision's playlist pagination, Songs to sample, and Now Playing artwork changes. Only version fields are adjusted at packaging time."
+  "description": "Full Electron studio release: reuse the exact 1.0.8-r2 studio source, changing only the packaged and displayed version to 1.0.9. Random cues are native-only."
 }
