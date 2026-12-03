@@ -765,6 +765,14 @@ void CueProcessor::processBlock(juce::AudioBuffer<float>& output, juce::MidiBuff
 }
 
 void CueProcessor::publish(std::unique_ptr<Sample> sample, int generation, bool preserveCues) {
+   #if JUCE_ANDROID
+    if(!sample->paged&&sample->frames()>0){
+        // Audio already in RAM can supply the exact overview before playback
+        // without waiting for the transient detector to scan it.
+        beatmaker::addWaveformPeaks(sample->waveform.peaks,sample->audio,0,0,sample->frames(),sample->frames());
+        sample->waveform.framesRead=sample->frames();
+    }
+   #endif
     bool automatic=false;
     {std::lock_guard<std::mutex> lock(metadataMutex);automatic=pendingSongChange&&pendingSongChange->generation==generation&&pendingSongChange->automatic;}
     if(automatic){
@@ -1164,9 +1172,13 @@ void CueProcessor::analyzeSong(const std::shared_ptr<Sample>& sample, int genera
         const auto cacheKey = sample->path + juce::String(file.getSize()) + juce::String(file.getLastModificationTime().toMilliseconds());
         const auto cache = libraryStore.mediaDirectory().getChildFile("Waveforms").getChildFile(juce::String::toHexString(cacheKey.hashCode64()) + ".json");
         const auto saved = hasFile ? juce::JSON::parse(cache.loadFileAsString()) : juce::var{};
-        std::array<float, 1024> peaks{};
+        beatmaker::WaveformPeaks peaks{};
         bool cachedPeaks = false;
-        if ((juce::int64)saved["frames"] == length) {
+        {
+            const std::lock_guard<std::mutex> lock(wave.mutex);
+            if(wave.framesRead==length){peaks=wave.peaks;cachedPeaks=true;}
+        }
+        if (!cachedPeaks && (juce::int64)saved["frames"] == length) {
             const auto peakData = saved["peaks"];
             if (const auto* array = peakData.getArray(); array && array->size() == (int)peaks.size()) {
                 cachedPeaks = true;

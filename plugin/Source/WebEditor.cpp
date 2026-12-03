@@ -581,6 +581,15 @@ void MobileWebEditor::timerCallback() {
     if(previousTrackRevision!=engine.nativeTrackRevision.load()){
         previousTrackRevision=engine.nativeTrackRevision.load();announced=false;pendingLoad=true;lastRevision=-1;emit("track",engine.nativeSnapshot());
     }
+   #if JUCE_ANDROID
+    if(generation!=previousWaveformGeneration&&engine.ready.load()){
+        auto waveform=engine.waveformSnapshot();
+        if((bool)waveform["ready"]&&generation==engine.audioGeneration()){
+            previousWaveformGeneration=generation;
+            browser.emitEventIfBrowserIsVisible("pluginSongWaveform",waveform);
+        }
+    }
+   #endif
     if(lastRevision!=engine.cueRevision.load()){lastRevision=engine.cueRevision.load();browser.emitEventIfBrowserIsVisible("pluginCues",engine.getWebCues());}
     juce::Array<juce::var> padEvents;
     for(int index=0;index<160;++index){

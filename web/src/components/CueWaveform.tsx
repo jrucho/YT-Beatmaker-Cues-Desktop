@@ -32,20 +32,19 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
     let timer:ReturnType<typeof setTimeout>;
     const media=beatmakerMedia();
     const ready=()=>{const state=usePlayer.getState();return selectCurrent(state)?.id===track.id&&(android||state.status!=='loading'&&media.readyState>0);};
+    const accept=(value:WaveformData)=>{
+      if(disposed||!ready()||value.ready===false||value.trackId!==track.id||!Array.isArray(value.peaks)||!value.peaks.length)return;
+      visiblePeaks||=value.peaks.some(peak=>peak>0);
+      setData(current=>current.trackId===value.trackId&&current.progress>value.progress?current:value);
+      if(android)rememberWaveform({trackId:track.id,bank:'',pad:0,duration:usePlayer.getState().duration},value);
+      if(value.progress>=1){finished=true;clearTimeout(timer);}
+    };
     const poll=async()=>{
       if(busy||finished||disposed)return;
       clearTimeout(timer);
       busy=true;
       try{
-        if(!document.hidden&&ready()){
-          const value=await invoke('waveform',{trackId:track.id});
-          if(!disposed&&ready()&&value.ready!==false&&value.trackId===track.id&&Array.isArray(value.peaks)&&value.peaks.length){
-            visiblePeaks||=value.peaks.some(peak=>peak>0);
-            setData(value);
-            if(android)rememberWaveform({trackId:track.id,bank:'',pad:0,duration:usePlayer.getState().duration},value);
-            if(value.progress>=1)finished=true;
-          }
-        }
+        if(!document.hidden&&ready())accept(await invoke('waveform',{trackId:track.id}));
       }catch{}finally{
         busy=false;
         if(!finished&&!disposed)timer=setTimeout(poll,android?(visiblePeaks?200:media.readyState>0?40:120):250);
@@ -54,10 +53,17 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
     void poll();
     const unsubscribe=usePlayer.subscribe((state,previous)=>{if(state.status!==previous.status||state.duration!==previous.duration)void poll();});
     const wake=()=>{void poll();};
-    if(android){media.addEventListener('loadedmetadata',wake);document.addEventListener('visibilitychange',wake);}
+    const opening=(event:Event)=>accept((event as CustomEvent<WaveformData>).detail);
+    if(android){
+      media.addEventListener('loadedmetadata',wake);document.addEventListener('visibilitychange',wake);
+      window.addEventListener('plugin-song-waveform',opening);
+    }
     return()=>{
       disposed=true;clearTimeout(timer);unsubscribe();
-      if(android){media.removeEventListener('loadedmetadata',wake);document.removeEventListener('visibilitychange',wake);}
+      if(android){
+        media.removeEventListener('loadedmetadata',wake);document.removeEventListener('visibilitychange',wake);
+        window.removeEventListener('plugin-song-waveform',opening);
+      }
     };
   },[track?.id,visible,invoke,android]);
   useEffect(()=>{

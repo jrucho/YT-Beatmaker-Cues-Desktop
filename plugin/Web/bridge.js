@@ -420,6 +420,7 @@
   });
   addEventListener('pagehide',persist);
   addEventListener('plugin-preferences-changed',persist);
+  backend.addEventListener('pluginSongWaveform',value=>window.dispatchEvent(new CustomEvent('plugin-song-waveform',{detail:value})));
   backend.addEventListener('pluginAudio',({event,payload})=>{
     if(features&&(event==='track'||event==='snapshot')&&payload.trackId&&payload.playback&&(payload.sourceId==null||payload.sourceId===performanceSourceId)){
       rememberSongPlayback(payload.trackId,payload.playback);

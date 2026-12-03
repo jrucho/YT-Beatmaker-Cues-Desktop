@@ -35,11 +35,23 @@ try{
     else pads.forEach((position,n)=>cues.setCue(n+1,position));
     window.__startupSamples={start:performance.now(),peaks:null,coarse:null,firstAudio:null,firstPaint:null,trackId:track.id};
     const log=window.__startupSamples;
+    const countPeaks=wave=>(wave?.peaks??[]).filter(value=>value>.001).length;
+    const time=()=>Math.round(performance.now()-log.start);
+    const onOpening=event=>{
+      const wave=event.detail;
+      if(wave.trackId!==track.id)return;
+      const count=countPeaks(wave);
+      log.opening={ms:time(),count,progress:wave.progress};
+      if(!log.peaks&&count>0)log.peaks=log.opening;
+      window.removeEventListener('plugin-song-waveform',onOpening);
+    };
+    window.__stopStartupObserver?.();
+    window.addEventListener('plugin-song-waveform',onOpening);
+    window.__stopStartupObserver=()=>window.removeEventListener('plugin-song-waveform',onOpening);
     const observe=async()=>{
-      const time=()=>Math.round(performance.now()-log.start);
       try {
         const wave=await __pluginInvoke('waveform',{trackId:track.id});
-        const nonzero=(wave.peaks??[]).filter(value=>value>.001).length;
+        const nonzero=countPeaks(wave);
         if(!log.peaks&&nonzero>0)log.peaks={ms:time(),count:nonzero,progress:wave.progress};
         if(!log.coarse&&nonzero>84)log.coarse={ms:time(),count:nonzero,progress:wave.progress};
         const canvas=document.querySelector('.cue-waveform canvas');
@@ -47,8 +59,11 @@ try{
           canvas.getContext('2d')?.getImageData(0,Math.floor(canvas.height*.32),canvas.width,1)
           .data.some((alpha,i)=>i%4===3&&alpha>0))log.firstPaint={ms:time()};
         const state=await __pluginInvoke('audio',{cmd:'snapshot'});
-        if(!log.firstAudio&&state.trackId===track.id&&state.ready&&state.playing&&state.position>0)
-          log.firstAudio={ms:time(),overviewProgress:wave.progress,nonzero,displayedProgress:Number(document.querySelector('.cue-waveform')?.dataset.waveformProgress??-1)};
+        if(!log.firstAudio&&state.trackId===track.id&&state.ready&&state.playing&&state.position>0){
+          const ms=time(),current=await __pluginInvoke('waveform',{trackId:track.id});
+          log.firstAudio={ms,overviewProgress:current.progress,nonzero:countPeaks(current)};
+          if(!log.peaks&&log.firstAudio.nonzero>0)log.peaks={ms,count:log.firstAudio.nonzero,progress:current.progress};
+        }
         if(!log.coarse||!log.firstAudio||!log.firstPaint)setTimeout(()=>{if(window.__startupSamples===log)void observe();},22);
       }catch{}
     };
@@ -104,15 +119,15 @@ try{
   }};
   console.log(JSON.stringify(report,null,2));
   if(!baseline){
-    assert(report.peaks.ms-report.firstAudio.ms<=150,'Real waveform peaks did not arrive with the first audio');
+    assert(report.firstAudio.nonzero>0&&report.opening?.count>0,'Native audio started without publishing real waveform peaks');
     assert(report.firstPaint.ms-report.firstAudio.ms<=450,'The WebView did not paint the waveform when playback started');
     assert(report.coarse.ms-report.firstAudio.ms<=2300,'Most of the overview stayed blank');
     assert(atTap.progress<1&&atRender<1,'Test must trigger the saved cue before the overview is complete');
     if(dice)assert(diceRoll.ms<4500&&diceRoll.progress<1,'The first dice roll waited on the full waveform');
-    assert(report.firstHit.nativeAccepted&&report.firstHit.nativeMs<350,'First cue was not rendered promptly by the native pad path');
+    assert(report.firstHit.nativeAccepted&&report.firstHit.nativeMs!=null&&report.firstHit.nativeMs<350,'First cue was not rendered promptly by the native pad path');
     assert.equal(report.firstHit.cacheMisses,0,'First cue interrupted playback while loading');
   }
 }finally{
-  try{await evaluate(`window.__startupSamples=null;__pluginStores.player.getState().status==="playing"&&__pluginStores.player.getState().toggle();`);}catch{}
+  try{await evaluate(`window.__stopStartupObserver?.();window.__startupSamples=null;__pluginStores.player.getState().status==="playing"&&__pluginStores.player.getState().toggle();`);}catch{}
   close();
 }

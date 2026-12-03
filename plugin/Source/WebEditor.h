@@ -65,6 +65,7 @@ private:
     juce::String previousAndroidPlatform;
    #if JUCE_ANDROID
     int previousAndroidGeneration=-1,previousAndroidSource=-1,previousAndroidInsets=-1;
+    int previousWaveformGeneration=-1;
    #endif
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MobileWebEditor)
 };
