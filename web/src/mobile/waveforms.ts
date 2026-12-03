@@ -90,19 +90,24 @@ export function useWaveformWindow(source:WaveformSource,from:number,to:number) {
 
 /** Prewarm the current bank during normal performance, before Fine is opened.
  * One request in flight keeps background decoding from flooding native storage. */
-export function useWarmPadWaveforms(track:Track|null|undefined,duration:number,bank:string,cues:Record<number,number>,samples:Record<string,PadSample>,count:number,enabled:boolean) {
+export function useWarmPadWaveforms(track:Track|null|undefined,duration:number,bank:string,cues:Record<number,number>,samples:Record<string,PadSample>,count:number,enabled:boolean,fineEdit:boolean) {
+  const android=(window as Window & {__pluginPlatform?:string}).__pluginPlatform==='android';
   useEffect(()=>{
     if(!enabled)return;
     for(let pad=1;pad<=count;pad++){
       const sample=samples[`${bank}:${pad}`],at=sample?sample.start??0:cues[pad];if(at==null||sample&&!sample.ready)continue;
+      // A song detail request opens a separate MediaCodec decoder. On Android
+      // only request it when Fine actually needs it; don't compete with audio
+      // and the overview for every saved or freshly rolled cue.
+      if(android&&!sample)continue;
       const source:WaveformSource={trackId:track?.id,sample:!!sample,bank,pad,path:sample?.path,duration:sample?.duration??duration,peaks:sample?.peaks};
       const span=Math.min(2,source.duration),from=Math.max(0,Math.min(source.duration-span,at-span/2));
       void requestWindow(source,from,from+span,()=>{const current=useCueStore.getState(),now=usePadSamples.getState().samples[`${bank}:${pad}`];return current.bank===bank&&(sample?now?.path===sample.path:(current.trackId===track?.id&&!now&&current.cues[pad]===at));});
     }
-  },[track?.id,duration,bank,cues,samples,count,enabled]);
+  },[track?.id,duration,bank,cues,samples,count,enabled,android]);
   useEffect(()=>{
-    if(!enabled||!track||duration<=0)return;let disposed=false,timer:ReturnType<typeof setTimeout>;
-    const poll=async()=>{try{const data:Peaks=await (window as any).__pluginInvoke('waveform');if(disposed)return;rememberWaveform({trackId:track.id,bank,pad:0,duration},data);if((data.progress??0)>=1)return;}catch{}if(!disposed)timer=setTimeout(poll,500);};
+    if(!enabled||!track||duration<=0||(android&&!fineEdit))return;let disposed=false,timer:ReturnType<typeof setTimeout>;
+    const poll=async()=>{try{const data:Peaks & {trackId?:string}=await (window as any).__pluginInvoke('waveform',{trackId:track.id});if(disposed)return;if(data.trackId===track.id){rememberWaveform({trackId:track.id,bank,pad:0,duration},data);if((data.progress??0)>=1)return;}}catch{}if(!disposed)timer=setTimeout(poll,500);};
     void poll();return()=>{disposed=true;clearTimeout(timer);};
-  },[track?.id,duration,enabled]);
+  },[track?.id,duration,enabled,android,fineEdit]);
 }

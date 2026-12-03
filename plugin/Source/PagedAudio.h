@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include <cmath>
+#include "WaveformPeaks.h"
 
 /** Fixed-size PCM cache. Decoder/IO and page eviction run off the audio thread.
  * The sole audio reader pins pages until its render segment completes; it never waits
@@ -24,7 +25,8 @@ public:
     static_assert(pageFrames*pageSlots==2*1024*1024,"Keep the fixed stereo PCM budget");
     static constexpr int residentFrameLimit=4*1024*1024;
     static constexpr int maxFrames=0x7ffffffe;
-    PagedAudio(std::unique_ptr<juce::AudioFormatReader>,int startFrame);
+    using CueTimes=std::array<double,16>;
+    PagedAudio(std::unique_ptr<juce::AudioFormatReader>,int startFrame,int bank=0,const CueTimes* saved=nullptr);
     ~PagedAudio();
     int frames() const {return length;}
     int channels() const {return channelCount;}
@@ -33,6 +35,8 @@ public:
     void clearCueJump() {jumpRange.store(0);}
     bool warmCueHeads(const std::vector<double>& seconds,const std::function<bool()>& cancelled = {});
    #if JUCE_ANDROID
+    // Available at publication, from the same pages that start playback.
+    const beatmaker::WaveformPeaks& initialWaveform() const {return openingPeaks;}
     // The waveform worker can hand decoded, page-aligned PCM back to the
     // playback worker. Neither thread discards the original stream decoder.
     void cacheDecodedAudio(const juce::AudioBuffer<float>&,int start,int count);
@@ -78,6 +82,7 @@ private:
     std::unique_ptr<DecodedPcm> decodedPcm;
     std::atomic<DecodedPcm*> fastReader{nullptr};
     bool triedPcmCache=false; // Waveform worker only.
+    beatmaker::WaveformPeaks openingPeaks{};
    #endif
     std::pair<int,int> pageRange(double from,double to) const;
     bool pinRange(int first,int last);

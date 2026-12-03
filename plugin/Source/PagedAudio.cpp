@@ -44,7 +44,7 @@ struct PagedAudio::DecodedPcm {
 };
 #endif
 
-PagedAudio::PagedAudio(std::unique_ptr<juce::AudioFormatReader> source,int startFrame)
+PagedAudio::PagedAudio(std::unique_ptr<juce::AudioFormatReader> source,int startFrame,int bank,const CueTimes* saved)
     :length((int)source->lengthInSamples),channelCount(juce::jmin(2,(int)source->numChannels)),
      pageCount((length-1)/pageFrames+1),rate(source->sampleRate),reader(std::move(source)),
      table(std::make_unique<std::atomic<Page*>[]>((size_t)pageCount)),pinnedTable(std::make_unique<Page*[]>((size_t)pageCount)) {
@@ -56,7 +56,18 @@ PagedAudio::PagedAudio(std::unique_ptr<juce::AudioFormatReader> source,int start
     requestedRange.store(((juce::uint64)first<<32)|(juce::uint32)first);
     std::array<int,pageSlots> wanted{};int count=0;
     for(int page=juce::jmax(0,first-1);page<=juce::jmin(pageCount-1,first+2);++page)wanted[(size_t)count++]=page;
-    for(int i=0;i<count;++i)if(!load(wanted[(size_t)i],wanted,count))throw std::runtime_error("Cannot decode the initial audio pages");
+    for(int i=0;i<count;++i){
+        const int page=wanted[(size_t)i];
+        if(!load(page,wanted,count))throw std::runtime_error("Cannot decode the initial audio pages");
+       #if JUCE_ANDROID
+        const int offset=page*pageFrames;
+        beatmaker::addWaveformPeaks(openingPeaks,table[(size_t)page].load()->audio,0,offset,juce::jmin(pageFrames,length-offset),length);
+       #endif
+    }
+    if(saved){
+        setCueBank(bank);
+        for(int pad=0;pad<16;++pad)setCue(cueBank.load()*16+pad,(*saved)[(size_t)pad]);
+    }
     worker=std::thread([this]{run();});
 }
 PagedAudio::~PagedAudio(){stopping.store(true);if(worker.joinable())worker.join();}
@@ -142,7 +153,7 @@ bool PagedAudio::warmCueHeads(const std::vector<double>& seconds,const std::func
         // Ready means the attack, pitch history and enough continuation for
         // the decoder to adopt this as the new playback window. The ordinary
         // saved-bank hints extend it further in the background.
-        const int headEnd=(int)(juce::jmin((juce::int64)length-1,(juce::int64)frame+(int)std::ceil(rate*.45))/pageFrames);
+        const int headEnd=juce::jmin(cueLastPage(frame),(int)(((juce::int64)frame+(int)std::ceil(rate*.45))/pageFrames));
         for(int page=cueFirstPage(frame);page<=headEnd;++page)pagesToWarm.push_back(page);
     }
     std::sort(pagesToWarm.begin(),pagesToWarm.end());
@@ -230,13 +241,21 @@ void PagedAudio::run(){
         // Repeat rolls that only need resident pages need not wait for more
         // decoding, even while the playback window is refilling.
         confirmWarmBatch();
-        for(int page=last+1;page<=playbackLast;++page)add(page);
         // Reserve the performing bank before filling spare slots with other
         // banks. A-to-J order otherwise evicts every later-bank attack as soon
         // as the song has more marked cues than the bounded cache can hold.
         const auto addCue=[&](int index){const int frame=cueFrames[(size_t)index].load();if(frame>=0)for(int page=cueFirstPage(frame);page<=cueLastPage(frame);++page)add(page);};
         for(int i=160;i<162;++i)addCue(i);
         const int active=cueBank.load()*16;
+       #if JUCE_ANDROID
+        // Start all sixteen attacks before speculating seconds ahead. The
+        // remaining PCM follows; immediate hits use the same pinned range.
+        for(int pad=0;pad<16;++pad)if(const int frame=cueFrames[(size_t)(active+pad)].load();frame>=0){
+            const int end=(int)(juce::jmin((juce::int64)length-1,(juce::int64)frame+(int)std::ceil(rate*.12))/pageFrames);
+            for(int page=cueFirstPage(frame);page<=end;++page)add(page);
+        }
+       #endif
+        for(int page=last+1;page<=playbackLast;++page)add(page);
         for(int pad=0;pad<16;++pad)addCue(active+pad);
         // A cue near the end can wrap straight into Repeat One. Keep the
         // start resident too, so the repeat itself does not introduce a gap.

@@ -7,9 +7,10 @@ audio was ready could send the first pad hit to an empty page. The transport
 would then fade to silence while the decoder sought to the cue.
 
 - One background task provides the waveform overview and zero-crossing index.
-  It starts on streamed tracks as soon as their audio is loaded. On long
-  Android MediaCodec tracks, a short scan across the song can find the initial
-  candidates while the full index is still being built.
+  On Android, peaks from the first playback pages are available immediately.
+  Short windows spaced across the song fill in the coarse overview and find
+  the first cue candidates. The full scan refines the overview and index in
+  the background.
 - A dice roll only shows new pads after their attacks and nearby playback
   frames are buffered. Already decoded Android PCM can warm those frames
   without a second slow codec seek. This uses a bounded temporary file,
@@ -19,7 +20,8 @@ would then fade to silence while the decoder sought to the cue.
   cancels the pending jump.
 - On Android, the saved session is available before the WebView starts the
   player, so reopening the app after an update doesn't replace saved cue banks
-  or the queue with a blank session.
+  or the queue with a blank session. The Android player also sends the saved
+  cue bank with each song load so the cache can prepare those pads early.
 
 Windows and Linux use the same paged playback engine for long files. They do
 not use Android MediaCodec; for AAC, their fallback uses FFmpeg to decode to
@@ -33,3 +35,8 @@ run `node scripts/check-android-random-cues.mjs --cold --track=<title>`. The
 test rolls three times and checks that the first touch to each tested pad
 reaches its new audio without a cache miss. The host timing includes adb and
 WebView inspection overhead; it is not a finger-to-speaker measurement.
+
+`node scripts/check-android-waveform-startup.mjs --track=<title>` also checks
+that real waveform peaks paint near the first audio and a saved pad plays
+before the scan finishes. Re-import a fresh test fixture and add `--dice` to
+check the first random roll and pad hit under the same conditions.

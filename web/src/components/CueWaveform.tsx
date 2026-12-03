@@ -7,6 +7,7 @@ import {useAppearance} from '../stores/appearance';
 import {beginEditGesture,endEditGesture} from '../mobile/editHistory';
 import {hasPadLooper,usePadLoopers} from '../mobile/padLoopers';
 import {usePlaybackFrame} from '../player/usePlaybackFrame';
+import {rememberWaveform} from '../mobile/waveforms';
 
 interface WaveformData {peaks:number[];progress:number;trackId?:string;ready?:boolean}
 
@@ -22,16 +23,43 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
   const [data,setData]=useState<WaveformData>({peaks:[],progress:0});
   const invoke=(window as unknown as {__pluginInvoke?: (name:string,request?:{trackId:string})=>Promise<WaveformData>}).__pluginInvoke;
   const visible=true;
+  const android=(window as Window & {__pluginPlatform?:string}).__pluginPlatform==='android';
+  const displayed=data.trackId===track?.id?data:undefined;
   usePlaybackFrame(seconds=>{if(playhead.current)playhead.current.style.transform=`translate3d(${duration>0?Math.min(100,Math.max(0,seconds/duration*100)):0}%,0,0)`;},!!invoke&&visible);
   useEffect(()=>{
     setData({peaks:[],progress:0});if(!invoke||!visible||!track)return;
-    let disposed=false,busy=false,finished=false;let timer:ReturnType<typeof setInterval>;
-    const ready=()=>{const state=usePlayer.getState();return state.status!=='loading'&&selectCurrent(state)?.id===track.id&&beatmakerMedia().readyState>0;};
-    const poll=async()=>{if(busy||finished||!ready())return;busy=true;try{const value=await invoke('waveform',{trackId:track.id});if(!disposed&&ready()&&value.ready!==false&&value.trackId===track.id&&Array.isArray(value.peaks)&&value.peaks.length){setData(value);if(value.progress>=1){finished=true;clearInterval(timer);}}}catch{}finally{busy=false;}};
-    void poll();timer=setInterval(()=>void poll(),250);
+    let disposed=false,busy=false,finished=false,visiblePeaks=false;
+    let timer:ReturnType<typeof setTimeout>;
+    const media=beatmakerMedia();
+    const ready=()=>{const state=usePlayer.getState();return selectCurrent(state)?.id===track.id&&(android||state.status!=='loading'&&media.readyState>0);};
+    const poll=async()=>{
+      if(busy||finished||disposed)return;
+      clearTimeout(timer);
+      busy=true;
+      try{
+        if(!document.hidden&&ready()){
+          const value=await invoke('waveform',{trackId:track.id});
+          if(!disposed&&ready()&&value.ready!==false&&value.trackId===track.id&&Array.isArray(value.peaks)&&value.peaks.length){
+            visiblePeaks||=value.peaks.some(peak=>peak>0);
+            setData(value);
+            if(android)rememberWaveform({trackId:track.id,bank:'',pad:0,duration:usePlayer.getState().duration},value);
+            if(value.progress>=1)finished=true;
+          }
+        }
+      }catch{}finally{
+        busy=false;
+        if(!finished&&!disposed)timer=setTimeout(poll,android?(visiblePeaks?200:media.readyState>0?40:120):250);
+      }
+    };
+    void poll();
     const unsubscribe=usePlayer.subscribe((state,previous)=>{if(state.status!==previous.status||state.duration!==previous.duration)void poll();});
-    return()=>{disposed=true;clearInterval(timer);unsubscribe();};
-  },[track?.id,visible,invoke]);
+    const wake=()=>{void poll();};
+    if(android){media.addEventListener('loadedmetadata',wake);document.addEventListener('visibilitychange',wake);}
+    return()=>{
+      disposed=true;clearTimeout(timer);unsubscribe();
+      if(android){media.removeEventListener('loadedmetadata',wake);document.removeEventListener('visibilitychange',wake);}
+    };
+  },[track?.id,visible,invoke,android]);
   useEffect(()=>{
     const node=canvas.current;if(!node)return;
     const draw=()=>{
@@ -39,14 +67,20 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
       node.width=Math.max(1,Math.round(width*scale));node.height=Math.max(1,Math.round(height*scale));
       const context=node.getContext('2d');if(!context)return;context.scale(scale,scale);
       context.fillStyle=getComputedStyle(node).getPropertyValue('--accent')||'#c3ec52';
-      const peak=Math.max(.01,...data.peaks);
-      data.peaks.forEach((value,index)=>{const h=Math.max(1,Math.min(1,value/peak)*(height-12));context.fillRect(index*width/data.peaks.length,(height-h)/2,Math.max(1,width/data.peaks.length-1),h);});
+      if(!displayed)return;
+      const peaks=displayed.peaks;
+      const peak=Math.max(.01,...peaks);
+      peaks.forEach((value,index)=>{
+        if(android&&displayed.progress<1&&value<=0)return;
+        const h=Math.max(1,Math.min(1,value/peak)*(height-12));
+        context.fillRect(index*width/peaks.length,(height-h)/2,Math.max(1,width/peaks.length-1),h);
+      });
     };
     draw();const observer=new ResizeObserver(draw);observer.observe(node);return()=>observer.disconnect();
-  },[data,visible,accent]);
+  },[displayed,visible,accent,android]);
   if(!invoke||!visible)return null;
   const timeAt=(clientX:number)=>{const bounds=root.current!.getBoundingClientRect();return Math.max(0,Math.min(duration,(clientX-bounds.left)/bounds.width*duration));};
-  return <div ref={root} className="cue-waveform" data-waveform-progress={data.progress} data-peak-count={data.peaks.length} data-waveform-track={data.trackId??''} aria-label="Song waveform" onPointerDown={event=>{if(event.button===0&&duration>0){const time=timeAt(event.clientX);if(event.metaKey||event.ctrlKey||event.shiftKey)useCueStore.getState().setNextCue(time);else usePlayer.getState().seek(time);}}} onDoubleClick={event=>{if(duration>0)useCueStore.getState().setNextCue(timeAt(event.clientX));}}>
+  return <div ref={root} className="cue-waveform" data-waveform-progress={displayed?.progress??0} data-peak-count={displayed?.peaks.length??0} data-waveform-track={displayed?.trackId??''} aria-label="Song waveform" onPointerDown={event=>{if(event.button===0&&duration>0){const time=timeAt(event.clientX);if(event.metaKey||event.ctrlKey||event.shiftKey)useCueStore.getState().setNextCue(time);else usePlayer.getState().seek(time);}}} onDoubleClick={event=>{if(duration>0)useCueStore.getState().setNextCue(timeAt(event.clientX));}}>
     <canvas ref={canvas} aria-hidden="true"/>
     <span ref={playhead} className="cue-wave-playhead" hidden={duration<=0} aria-hidden="true"/>
     {duration>0&&Object.entries(cues).filter(([number])=>Number(number)<=padCount&&!samples[`${bank}:${number}`]&&!hasPadLooper(bank,Number(number),track?.id??null)).map(([number,time])=><button key={number} type="button" role="slider" aria-label={`Move cue ${bank}${number}`} aria-valuemin={0} aria-valuemax={duration} aria-valuenow={time} className="cue-wave-marker" style={{left:`${time/duration*100}%`}}

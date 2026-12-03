@@ -5,13 +5,17 @@ export const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export const adb=(...args)=>execFileSync(process.env.ADB||'adb',args,{encoding:'utf8'}).trim();
 export async function connectAndroidWebView(){
   const application=process.env.ANDROID_APPLICATION_ID||'app.owaega.beatmakercuesstandalone';
+  const port=Number(process.env.ANDROID_DEVTOOLS_PORT??9223);
+  assert(Number.isInteger(port)&&port>=1024&&port<=65535,'Invalid Android WebView debug port');
   adb('shell','am','start','-W','-n',`${application}/app.musike.android.MainActivity`);
   const pid=adb('shell','pidof',application);assert(/^\d+$/.test(pid),'Native app process missing');
-  adb('forward','tcp:9223',`localabstract:webview_devtools_remote_${pid}`);
+  adb('forward',`tcp:${port}`,`localabstract:webview_devtools_remote_${pid}`);
   let target;
   for(let i=0;i<100;i++){
-    const targets=await(await fetch('http://127.0.0.1:9223/json/list')).json();
-    target=targets.find(value=>value.url.startsWith('https://juce.backend/'));
+    try {
+      const targets=await(await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      target=targets.find(value=>value.url.startsWith('https://juce.backend/'));
+    } catch { /* The WebView socket may not exist yet on a cold activity launch. */ }
     if(target)break;
     await delay(100);
   }

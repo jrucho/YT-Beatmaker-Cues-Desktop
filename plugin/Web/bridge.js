@@ -312,6 +312,9 @@
     }
   };
   window.fetch=window.fetch.bind(window);
+  const storedCues=trackId=>{
+    try{return JSON.parse(localStorage.getItem('musike:cues:v1')||'{}')?.[trackId]||{};}catch{return {};}
+  };
   window.__pluginAudioBridge={
     ...(window.__JUCE__.initialisationData.songTransitions?.[0]===true?{navigate:request=>invoke('audio',{cmd:'navigate',...request}).then(result=>result?.accepted===true)}:{}),
     postMessage:message=>{
@@ -322,6 +325,11 @@
       if(message.cmd==='load'){
         performanceSourceId=message.sourceId;
         performanceTrackId=message.queue?.tracks?.[message.queue.index]?.id||'';
+        if(window.__pluginPlatform==='android'&&message.url&&performanceTrackId){
+          message={...message,cueState:{trackId:performanceTrackId,
+            bank:window.__pluginStores?.cues.getState().bank||localStorage.getItem('musike:cue-bank')||'A',
+            preset:localStorage.getItem('musike:midi:preset')||'sp404mkii-a',cues:storedCues(performanceTrackId)}};
+        }
         syncPadMap();
       }
       const action={cue:0,seek:1,play:2,pause:3}[message.cmd];
@@ -382,7 +390,7 @@
     const stores=window.__pluginStores;
     if(stores&&!reconciling){
       const cue=stores.cues.getState();
-      const sync=JSON.stringify({trackId:cue.trackId,bank:cue.bank,cues:JSON.parse(localStorage.getItem('musike:cues:v1')||'{}')[cue.trackId]||{},preset:localStorage.getItem('musike:midi:preset')||(window.__pluginHosted?'linear16':'sp404mkii-a')});
+      const sync=JSON.stringify({trackId:cue.trackId,bank:cue.bank,cues:storedCues(cue.trackId),preset:localStorage.getItem('musike:midi:preset')||(window.__pluginHosted?'linear16':'sp404mkii-a')});
       if(sync!==lastSynced){lastSynced=sync;invoke('syncCues',JSON.parse(sync)).catch(console.error);}
     }
   }

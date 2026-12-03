@@ -490,6 +490,10 @@ juce::var MobileWebEditor::audio(const juce::var& message) {
         lastPosition=(double)message["startAt"];previousPlaying=false;
         const auto queue=message["queue"];const auto tracks=queue["tracks"];const int index=(int)queue["index"];
         const auto id=tracks.isArray()&&index>=0&&index<tracks.size()?tracks[index]["id"].toString():juce::String{};
+       #if JUCE_ANDROID
+        if(sourceUrl.isNotEmpty()&&id.isNotEmpty()&&message["cueState"]["trackId"].toString()==id)
+            engine.syncWebCues(message["cueState"]);
+       #endif
         if(sourceUrl.isNotEmpty())engine.loadRemote(sourceUrl,lastPosition,id);
         else {
             const auto previous=engine.unloadSong();pendingLoad=false;

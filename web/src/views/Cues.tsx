@@ -153,7 +153,7 @@ export default function Cues() {
   const [devices, setDevices] = useState<MidiDevice[]>([]);
   /** Legacy hold-to-mark timers; preview performance holds leave saved cues intact. */
   const presses = useRef(new Map<number, number>());
-  useWarmPadWaveforms(track,duration,bank,cues,samples,mapping.padToNote.length,padLayoutEnabled);
+  useWarmPadWaveforms(track,duration,bank,cues,samples,mapping.padToNote.length,padLayoutEnabled,fineEdit);
 
   useEffect(()=>{
     const preventSelection=(event:Event)=>{

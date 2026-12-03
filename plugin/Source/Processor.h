@@ -36,7 +36,11 @@ public:
             std::mutex mutex;
             std::condition_variable changed;
             State state = State::idle;
-            std::array<float, 1024> peaks{};
+            beatmaker::WaveformPeaks peaks{};
+           #if JUCE_ANDROID
+            beatmaker::WaveformPeaks previewPeaks{};
+            bool previewScanned=false;
+           #endif
             std::vector<double> transients, previewTransients;
             juce::int64 framesRead = 0;
         } waveform;
@@ -134,7 +138,6 @@ public:
     juce::String getLegacyState() const {std::lock_guard<std::mutex> lock(metadataMutex);return legacyState;}
     void syncWebCues(const juce::var&);
     juce::var getWebCues() const;
-    void setWebTrack(const juce::String&);
     void setNativeQueue(const juce::var&);
     juce::var nativeSnapshot() const;
     bool performRemoteAction(RemoteAction,double position=0);
@@ -202,7 +205,7 @@ private:
         int bank,pad,generation;
         bool replayed;
     };
-    std::shared_ptr<Sample> songForAnalysis(const juce::String& expectedTrack,int generation,juce::String* trackId=nullptr);
+    std::shared_ptr<Sample> songForAnalysis(const juce::String& expectedTrack,int generation,juce::String* trackId=nullptr,bool requirePlayback=true);
     void startSongAnalysis(const std::shared_ptr<Sample>&, int generation);
     void analyzeSong(const std::shared_ptr<Sample>&, int generation);
     void execute(const Command&);
