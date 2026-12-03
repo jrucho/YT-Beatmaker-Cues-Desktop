@@ -17,6 +17,9 @@ would then fade to silence while the decoder sought to the cue.
 - If any cue is cold, keep playing from the current position until the target
   audio is ready. It takes one press. A newer cue, a pause, or a song change
   cancels the pending jump.
+- On Android, the saved session is available before the WebView starts the
+  player, so reopening the app after an update doesn't replace saved cue banks
+  or the queue with a blank session.
 
 Windows and Linux use the same paged playback engine for long files. They do
 not use Android MediaCodec; for AAC, their fallback uses FFmpeg to decode to

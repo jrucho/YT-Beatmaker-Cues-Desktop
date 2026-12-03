@@ -94,6 +94,16 @@ juce::WebBrowserComponent::Options MobileWebEditor::options() {
    #if JUCE_WINDOWS
     configuration=configuration.withBackend(juce::WebBrowserComponent::Options::Backend::webview2);
    #endif
+    auto initialStorage=engine.sessionUiState();
+   #if JUCE_ANDROID
+    if(engine.wrapperType==juce::AudioProcessor::wrapperType_Standalone&&engine.getWebState()=="{}"){
+        // On a cold start the WebView can initialise its player before the
+        // async initialState reply. Seed it with the saved queue and cue banks
+        // so the first preference write cannot replace them with empty state.
+        try {initialStorage=engine.libraryStore.readPreferences(engine.getSessionId());}
+        catch(const std::exception& e){juce::Logger::outputDebugString(juce::String("Initial Android preferences: ")+e.what());}
+    }
+   #endif
     return configuration.withNativeIntegrationEnabled()
        #if BEATMAKER_DESKTOP_BETA
         .withInitialisationData("desktopBeta",true)
@@ -111,7 +121,7 @@ juce::WebBrowserComponent::Options MobileWebEditor::options() {
        #else
         .withInitialisationData("nativePlatform","desktop")
        #endif
-        .withInitialisationData("pluginStorage",engine.sessionUiState())
+        .withInitialisationData("pluginStorage",initialStorage)
         .withInitialisationData("hostedPlugin",engine.wrapperType!=juce::AudioProcessor::wrapperType_Standalone&&engine.wrapperType!=juce::AudioProcessor::wrapperType_Undefined)
        #if JUCE_IOS && BEATMAKER_IOS_PREVIEW
         .withInitialisationData("iosPreviewFeatures",engine.wrapperType==juce::AudioProcessor::wrapperType_Standalone||engine.wrapperType==juce::AudioProcessor::wrapperType_Undefined)
