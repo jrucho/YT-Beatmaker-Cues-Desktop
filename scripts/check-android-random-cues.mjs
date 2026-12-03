@@ -59,6 +59,7 @@ try{
           return s.playing&&!s.buffering&&s.position>target+.001&&s.position<target+1.5&&s;
         },15000);
         const after=await platform();
+        assert(after.fastCommandsAccepted>before.fastCommandsAccepted,'The native touch did not queue a pad command');
         during.push({pad,target,hostObservedMs:Math.round(performance.now()-start),
           inputToRenderMs:after.lastFastCommandToRenderMs,playhead:played.position,cacheMisses:(await native()).cacheMisses-d.cacheMisses});
       }finally{motion('UP',point);}

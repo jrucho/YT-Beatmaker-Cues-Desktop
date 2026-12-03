@@ -237,7 +237,11 @@ void PagedAudio::run(){
         const auto addCue=[&](int index){const int frame=cueFrames[(size_t)index].load();if(frame>=0)for(int page=cueFirstPage(frame);page<=cueLastPage(frame);++page)add(page);};
         for(int i=160;i<162;++i)addCue(i);
         const int active=cueBank.load()*16;
-        for(int pad=0;pad<160&&count<pageSlots;++pad)addCue((active+pad)%160);
+        for(int pad=0;pad<16;++pad)addCue(active+pad);
+        // A cue near the end can wrap straight into Repeat One. Keep the
+        // start resident too, so the repeat itself does not introduce a gap.
+        for(int page=0;page<4;++page)add(page);
+        for(int pad=16;pad<160&&count<pageSlots;++pad)addCue((active+pad)%160);
         for(int i=0;i<count&&!stopping.load()&&!readFailed.load();++i){
             if(jumpRange.load()!=jump||cueHintsRevision.load()!=hints)break;
             const auto latest=requestedRange.load();
