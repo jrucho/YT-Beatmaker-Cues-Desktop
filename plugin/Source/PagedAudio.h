@@ -2,13 +2,18 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <thread>
+#include <vector>
 #include <cmath>
 
 /** Fixed-size PCM cache. Decoder/IO and page eviction run off the audio thread.
  * The sole audio reader pins pages until its render segment completes; it never waits
- * for a missing page. A cold jump asks the worker for that range and is retried
- * by the processor after a short fade to silence.
+ * for a missing page. A cue can request a destination independently of the
+ * playing range, and a dice roll can wait for a batch off the audio thread.
  */
 class PagedAudio final {
 public:
@@ -24,6 +29,14 @@ public:
     int frames() const {return length;}
     int channels() const {return channelCount;}
     bool prepareRange(double from,double to); // Audio thread only, no IO/locks/allocation.
+    bool prepareCueJump(double from,double to); // Audio thread; does not move the playback window.
+    void clearCueJump() {jumpRange.store(0);}
+    bool warmCueHeads(const std::vector<double>& seconds,const std::function<bool()>& cancelled = {});
+   #if JUCE_ANDROID
+    // The waveform worker can hand decoded, page-aligned PCM back to the
+    // playback worker. Neither thread discards the original stream decoder.
+    void cacheDecodedAudio(const juce::AudioBuffer<float>&,int start,int count);
+   #endif
     float value(int frame,int channel) const;
     void releasePages(); // Audio thread, once per processBlock.
     void setCue(int index,double seconds) {
@@ -50,10 +63,25 @@ private:
     std::array<std::atomic<int>,162> cueFrames;
     std::atomic<int> cueBank{0};
     std::atomic<unsigned> cueHintsRevision{0};
-    std::atomic<juce::uint64> requestedRange{0};
+    std::atomic<juce::uint64> requestedRange{0},jumpRange{0};
     std::atomic<bool> stopping{false},readFailed{false};
     std::atomic<int> cachedPages{0},reads{0};
     std::thread worker;
+    std::mutex warmMutex;
+    std::condition_variable warmChanged;
+    std::vector<int> warmPages; // Worker requests only, never touched by the audio callback.
+    unsigned warmSerial=0;
+    bool warmReady=false;
+    std::chrono::steady_clock::time_point warmUntil{};
+   #if JUCE_ANDROID
+    struct DecodedPcm;
+    std::unique_ptr<DecodedPcm> decodedPcm;
+    std::atomic<DecodedPcm*> fastReader{nullptr};
+    bool triedPcmCache=false; // Waveform worker only.
+   #endif
+    std::pair<int,int> pageRange(double from,double to) const;
+    bool pinRange(int first,int last);
+    bool resident(int first,int last) const;
     bool load(int page,const std::array<int,pageSlots>& wanted,int wantedCount);
     int cueHistoryFrames() const {return juce::jmin(pageFrames*2,(int)std::ceil(rate*.04));}
     int cueFirstPage(int frame) const {return juce::jmax(0,frame-cueHistoryFrames())/pageFrames;}

@@ -11,6 +11,11 @@ on:
         description: Build only the released native edition
         default: false
         type: boolean
+      targets:
+        description: Select native jobs for a targeted verification build
+        type: choice
+        default: all
+        options: [all, android, windows-linux]
   workflow_call:
     inputs:
       source_sha:
@@ -42,10 +47,11 @@ permissions:
 
 jobs:
   desktop-plugins:
+    if: ${{ inputs.targets != 'android' }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.linux_only && '["ubuntu-24.04"]' || inputs.published_platforms_only && '["macos-15", "windows-latest"]' || '["macos-15", "windows-latest", "ubuntu-24.04"]') }}
+        os: ${{ fromJSON(inputs.linux_only && '["ubuntu-24.04"]' || inputs.targets == 'windows-linux' && '["windows-latest", "ubuntu-24.04"]' || inputs.published_platforms_only && '["macos-15", "windows-latest"]' || '["macos-15", "windows-latest", "ubuntu-24.04"]') }}
         edition: ${{ fromJSON(inputs.main_only && '["main"]' || '["main", "desktop-beta"]') }}
     runs-on: ${{ matrix.os }}
     env:
@@ -259,7 +265,7 @@ jobs:
           if-no-files-found: error
 
   android-standalone:
-    if: ${{ !inputs.linux_only }}
+    if: ${{ inputs.targets != 'windows-linux' && !inputs.linux_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -309,7 +315,7 @@ jobs:
           if-no-files-found: error
 
   ios-auv3:
-    if: ${{ !inputs.linux_only }}
+    if: ${{ inputs.targets != 'android' && inputs.targets != 'windows-linux' && !inputs.linux_only }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:

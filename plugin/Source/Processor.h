@@ -3,6 +3,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <functional>
@@ -30,6 +31,15 @@ public:
     };
     struct Target { int bank = -1, pad = -1; };
     struct Sample {
+        struct Waveform {
+            enum class State { idle, running, complete, failed };
+            std::mutex mutex;
+            std::condition_variable changed;
+            State state = State::idle;
+            std::array<float, 1024> peaks{};
+            std::vector<double> transients, previewTransients;
+            juce::int64 framesRead = 0;
+        } waveform;
         juce::AudioBuffer<float> audio;
         std::unique_ptr<PagedAudio> paged;
         double rate = 44100; juce::String path;
@@ -155,11 +165,6 @@ public:
     LibraryStore libraryStore;
     juce::ThreadPool networkWorkers{4};
     juce::ThreadPool waveformWorkers{1};
-    std::mutex waveformMutex;
-    juce::String waveformPath;
-    std::vector<float> waveformPeaks;
-    juce::int64 waveformReadFrames=0,waveformTotalFrames=0;
-    bool waveformLoading=false;
     std::atomic<int> selectedBank{0}, preset{0}, activePad{-1};
     std::atomic<int> lastTriggeredPad{-1};
     std::atomic<int> lastMidiPad{-1};
@@ -191,17 +196,25 @@ public:
     std::atomic<int> editorWidth{0},editorHeight{0};
 
 private:
-    std::mutex transientCueMutex;
-    int analyzedCueGeneration = -1;
-    juce::String analyzedCuePath;
-    std::vector<double> analyzedCuePositions;
+    struct PendingCue {
+        double seconds;
+        float velocity;
+        int bank,pad,generation;
+        bool replayed;
+    };
+    std::shared_ptr<Sample> songForAnalysis(const juce::String& expectedTrack,int generation,juce::String* trackId=nullptr);
+    void startSongAnalysis(const std::shared_ptr<Sample>&, int generation);
+    void analyzeSong(const std::shared_ptr<Sample>&, int generation);
     void execute(const Command&);
     void hit(int bank, int pad, bool replace, float velocity);
+    void triggerCue(double seconds,float velocity,int bank,int pad);
+    void finishCue(const PendingCue&);
+    void cancelPendingCue();
     void jump(double seconds, float velocity);
     void render(juce::AudioBuffer<float>&, int start, int count);
-    void renderCore(juce::AudioBuffer<float>&,int start,int count);
+    void renderCore(juce::AudioBuffer<float>&,int start,int count,bool cueRangePinned=false);
     bool voiceIsPlaying() const {return renderingOutgoing?outgoingVoice.playing:playing.load();}
-    void stopVoice(){if(renderingOutgoing)outgoingVoice.playing=false;else{playing.store(false);needAdvance.store(true);}}
+    void stopVoice(){if(renderingOutgoing)outgoingVoice.playing=false;else{playing.store(false);if(!pendingCue)needAdvance.store(true);}}
     float voiceGain(){return renderingOutgoing?1.0f:outputGain.getNextValue()*(muted.load()?0.0f:1.0f);}
     bool voiceLoops() const{return renderingOutgoing?outgoingVoice.loop:handoverReady.load()?renderLoopEnabled:loopEnabled.load();}
     double voiceLoopIn() const{return renderingOutgoing?outgoingVoice.loopIn:handoverReady.load()?renderLoopIn:loopIn.load();}
@@ -211,7 +224,7 @@ private:
     void finishCrossfade();
     void maybeStartAutomaticTransition();
     void updateAutoTransitionAvailabilityLocked();
-    bool prepareAudio(double from,double to);
+    bool prepareAudio(double from,double to,bool cueRangePinned=false);
     void renderBuffering(juce::AudioBuffer<float>&,int start,int count);
     float processEffect(float sample,int channel) const;
     void outputFrame(juce::AudioBuffer<float>&,int frame,beatmaker::dsp::Stereo voice,float gain);
@@ -250,7 +263,7 @@ private:
     std::atomic<Sample*> audioHazard{nullptr};
     std::atomic<Sample*> outgoingHazard{nullptr},handoverHazard{nullptr};
     // Loaded sample ownership stays off the real-time thread, including old generations.
-    std::vector<std::unique_ptr<Sample>> retained;
+    std::vector<std::shared_ptr<Sample>> retained;
     mutable std::mutex metadataMutex;
     juce::String status{"Load audio or press Demo to begin"}, samplePath;
     int publishedSongGeneration = -1;
@@ -273,6 +286,7 @@ private:
     void runQueue();
     bool submitRemoteCommand(Command);
     Sample* current = nullptr;
+    std::optional<PendingCue> pendingCue; // Audio callback only.
     double hostRate = 44100, position = 0;
     float velocityGain = 1;
     int fadeLength = 132, fadeRemaining = 0;

@@ -21,7 +21,10 @@ public:
             throw std::invalid_argument("Invalid waveform for cue analysis");
         hop = std::max(4, (int)std::lround(rate * .005));
         lookBack = (int)std::lround(rate * .012);
-        ring.resize((size_t)(lookBack + hop + 2));
+        size_t ringSize = 1;
+        while (ringSize < (size_t)(lookBack + hop + 2)) ringSize *= 2;
+        ring.resize(ringSize);
+        ringMask = ringSize - 1;
         // Keep the best attack in each slice, distributed across the whole song.
         slice = std::max<std::int64_t>(std::lround(rate * .075), (length - 1) / 4096 + 1);
         candidates.resize((size_t)((length - 1) / slice + 1));
@@ -31,7 +34,7 @@ public:
         stereo = right != nullptr;
         for (int i = 0; i < count && cursor < length; ++i, ++cursor) {
             const std::array<float, 2> pcm{finite(left[i]), right ? finite(right[i]) : 0.f};
-            ring[(size_t)cursor % ring.size()] = pcm;
+            ring[(size_t)cursor & ringMask] = pcm;
             for (int c = 0; c < (stereo ? 2 : 1); ++c) {
                 const auto slope = (double)pcm[c] - previous[c];
                 power[c] += (double)pcm[c] * pcm[c];
@@ -69,6 +72,7 @@ private:
     int hop = 0, lookBack = 0, inHop = 0;
     bool stereo = false;
     std::vector<std::array<float, 2>> ring;
+    size_t ringMask = 0;
     std::vector<Candidate> candidates;
     std::array<float, 2> previous{};
     std::array<double, 2> power{}, edgePower{}, strongestSlope{};
@@ -101,8 +105,8 @@ private:
     double snapBefore(std::int64_t at, int channel, double level) const {
         double frame = -1, cost = std::numeric_limits<double>::infinity();
         for (auto i = std::max<std::int64_t>(1, at - lookBack); i <= at; ++i) {
-            const auto& a = ring[(size_t)(i - 1) % ring.size()];
-            const auto& b = ring[(size_t)i % ring.size()];
+            const auto& a = ring[(size_t)(i - 1) & ringMask];
+            const auto& b = ring[(size_t)i & ringMask];
             const double x = a[channel], y = b[channel];
             if (x != 0 && y != 0 && (x < 0) == (y < 0)) continue;
             // Linear interpolation matches the normal song renderer. With

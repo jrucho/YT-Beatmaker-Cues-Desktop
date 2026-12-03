@@ -137,6 +137,9 @@ static void sampleStartEditingTests(){
           "Random cues did not use the active song's PCM and its exact zero before the attack");
     check(processor.getCue(0,0)<0&&!processor.playing.load()&&processor.playhead.load()==0,
           "Analyzing a waveform moved the transport or wrote cues");
+    const auto waveform=processor.waveformSnapshot(track["id"].toString());
+    check((double)waveform["progress"]==1&&waveform["peaks"].size()==1024,
+          "The dice and overview must share one completed PCM pass");
     rejected=false;try{processor.transientCues(request,generation,[]{return true;});}catch(const std::exception&){rejected=true;}
     check(rejected,"Cancelled random cues returned a cached result");
     processor.unloadSong();
@@ -680,15 +683,17 @@ static void longTrackTests(){
     renderChecked(processor,output,midi);processor.submit({CueProcessor::Action::play});renderChecked(processor,output,midi);
     check(std::abs(processor.getDuration()-645)<0.001,"Long sample duration was truncated");
     check(output.getMagnitude(0,512)>0.2f&&output.getMagnitude(1,512)>0.2f,"Long stereo sample failed to play");
-    // Force a cold decoder read to take much longer than an audio block. The
-    // render callback must fade/hold the requested position rather than decode.
+    // Force a cold decoder read to take much longer than an audio block.
+    // Pressing once must keep rendering the old PCM, not fade to silence.
     delay->store(true);
     const double cold=610.125;
-    const float before=output.getSample(0,511);
+    const auto before=(juce::int64)std::llround(processor.playhead.load()*48000);
     processor.submit({CueProcessor::Action::cue,0,0,cold});renderChecked(processor,output,midi);
-    check(std::abs(output.getSample(0,0)-before)<1.0e-6,"Cold cue introduced a discontinuity");
-    check(std::abs(processor.playhead.load()-cold)<0.0001,"Cold cue advanced while its page was unavailable");
-    check((bool)processor.loadDiagnostics()["buffering"],"Cold cache miss was not exposed");
+    for(int i=0;i<512;++i)check(std::abs(output.getSample(0,i)-.8f*LongToneReader::tone(before+i,0))<1e-6,
+                              "A cold cue interrupted the playing audio");
+    check(processor.playhead.load()>=((double)before+511)/48000&&
+          processor.playhead.load()<1&&!(bool)processor.loadDiagnostics()["buffering"],
+          "Waiting for a cold destination must not move the playing read head or enter buffering");
     // A second cue replaces the pending first one; old work may finish but cannot
     // move playback back to the old position.
     const double latest=520.25;
@@ -698,11 +703,17 @@ static void longTrackTests(){
     renderChecked(processor,output,midi);
     const auto lastFrame=(juce::int64)std::llround(processor.playhead.load()*48000)-1;
     for(int channel=0;channel<2;++channel)check(std::abs(output.getSample(channel,511)-0.8f*LongToneReader::tone(lastFrame,channel))<0.0001,"Paged output differs from the source PCM");
+    // A pending cold jump must not start playback again after the user pauses.
+    processor.submit({CueProcessor::Action::cue,0,0,290});
+    processor.submit({CueProcessor::Action::pause});
+    renderChecked(processor,output,midi);
+    for(int i=0;i<30;++i){renderChecked(processor,output,midi);juce::Thread::sleep(1);}
+    check(!processor.playing.load()&&processor.playhead.load()<latest+.1,"Pause did not cancel a pending cue");
     // Exercise eviction far beyond the cache's capacity, including page boundaries.
     for(int jump=0;jump<90;++jump){
         const double target=std::fmod(jump*113.713,640.0);
         processor.submit({CueProcessor::Action::cue,0,0,target});
-        for(int i=0;i<2000;++i){renderChecked(processor,output,midi);if(processor.playhead.load()>target+0.001)break;juce::Thread::sleep(1);}
+        for(int i=0;i<2000;++i){renderChecked(processor,output,midi);const auto at=processor.playhead.load();if(at>target+.001&&at<target+.1)break;juce::Thread::sleep(1);}
         check(processor.playhead.load()>target+0.001&&processor.playhead.load()<target+0.1,"Evicted page did not resume at the requested cue");
         for(int i=0;i<2000;++i){renderChecked(processor,output,midi);if(!(bool)processor.loadDiagnostics()["buffering"])break;juce::Thread::sleep(1);}
         const auto frame=(juce::int64)std::llround(processor.playhead.load()*48000)-1;
@@ -764,6 +775,34 @@ static void longTrackTests(){
         check(failure.nativeErrorRevision.load()>0&&!failure.ready.load()&&failure.getStatus().contains("page decoding failed"),"Background decoder failure left an endless cache wait");
     }
     std::cout<<"PASS: 645-second stereo sample, fixed 16 MiB PCM cache, cold/latest/warmed cues, 90 evictions, loop, independent pitch/speed, offline bounce, exact end and background errors; no callback decode/allocation\n";
+}
+
+static void warmRandomCueTests(){
+    auto source=std::make_unique<CueProcessor::Sample>();source->rate=48000;source->path="dice-cache-fixture:";
+    source->paged=std::make_unique<PagedAudio>(std::make_unique<LongToneReader>(),0);
+    auto* cache=source->paged.get();
+    CueProcessor processor;processor.prepareToPlay(48000,512);processor.installSampleForTest(std::move(source));
+    juce::AudioBuffer<float> audio(2,512);juce::MidiBuffer midi;
+    renderChecked(processor,audio,midi);processor.submit({CueProcessor::Action::play});renderChecked(processor,audio,midi);
+    std::vector<double> roll;
+    for(int i=0;i<16;++i)roll.push_back(25.+i*35.1);
+    const double before=processor.playhead.load();
+    check(cache->warmCueHeads(roll),"Dice finished before preloading distant cue heads");
+    check(processor.playhead.load()==before&&processor.getCue(0,0)<0,"Warming audio edited a cue or moved transport");
+    const auto misses=processor.loadDiagnostics()["cacheMisses"];
+    // Play each pad as soon as the batch is released, including before the
+    // periodic native saved-cue hint sweep has refreshed the current bank.
+    for(int i:{15,1,10,3,13,5,0,4,14,6,9,8,2,11,7,12}){
+        processor.submit({CueProcessor::Action::cue,0,i,roll[(size_t)i]});
+        renderChecked(processor,audio,midi);
+        check(processor.playhead.load()>roll[(size_t)i]+.001&&std::abs(processor.playhead.load()-roll[(size_t)i])<.02,
+              "A prepared random cue did not play in its very first block");
+        check((int)processor.loadDiagnostics()["cacheMisses"]==(int)misses&&audio.getMagnitude(0,512)>.25f,
+              "A prepared random cue played silence or read a cold page");
+    }
+    check(cache->pcmBytes()==16*1024*1024,"Ready random pads grew the bounded audio cache");
+    check(!cache->warmCueHeads({210.15},[]{return true;}),"A cancelled roll was acknowledged as ready");
+    std::cout<<"PASS: all 16 random cue jumps render on their first hit, without changing the transport during preparation or growing the PCM cache\n";
 }
 
 static void selectedBankCacheTests(){
@@ -1036,6 +1075,7 @@ int main() {
         crossfadePlaybackTests();
         pagedCrossfadeTests();
         selectedBankCacheTests();
+        warmRandomCueTests();
         longTrackTests();
         return 0;
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << "\n"; return 1; }
