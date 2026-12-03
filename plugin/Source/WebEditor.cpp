@@ -100,7 +100,19 @@ juce::WebBrowserComponent::Options MobileWebEditor::options() {
         // On a cold start the WebView can initialise its player before the
         // async initialState reply. Seed it with the saved queue and cue banks
         // so the first preference write cannot replace them with empty state.
-        try {initialStorage=engine.libraryStore.readPreferences(engine.getSessionId());}
+        try {
+            initialStorage=engine.libraryStore.readPreferences(engine.getSessionId());
+            const auto stored=juce::JSON::parse(initialStorage);
+            const auto player=juce::JSON::parse(stored["musike:player"].toString());
+            const auto queue=player["queue"];const int index=(int)player["index"];
+            const auto id=queue.isArray()&&index>=0&&index<queue.size()?queue[index]["id"].toString():juce::String{};
+            const auto allCues=juce::JSON::parse(stored["musike:cues:v1"].toString());
+            engine.setWebState(initialStorage,false);
+            // Native cue notifications can arrive before the stores finish
+            // their first sync. Seed the native copy from the same session.
+            engine.syncWebCues(object({{"trackId",id},{"bank",stored["musike:cue-bank"]},
+                {"preset",stored["musike:midi:preset"]},{"cues",id.isNotEmpty()?allCues[juce::Identifier(id)]:juce::var{}}}));
+        }
         catch(const std::exception& e){juce::Logger::outputDebugString(juce::String("Initial Android preferences: ")+e.what());}
     }
    #endif
