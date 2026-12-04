@@ -1,12 +1,15 @@
-// Real Android WebView, MediaCodec and touch input, isolated test APK only.
-// Import a new local Beatmaker-Cue-QA-180s or Beatmaker-Cue-QA-480s AAC fixture
-// before running the cold test; the synthetic beats have peaks throughout.
+// Real Android WebView, AAC decoding and touch input, isolated test APK only.
+// Use Beatmaker-Cue-QA-180s or Beatmaker-Cue-QA-480s (continuous synthetic beats).
+// --cold: require a first load with no prepared cache.
+// --prepared: verify a previously scanned/imported song has its full waveform.
 import assert from 'node:assert/strict';
 import {connectAndroidWebView,delay} from './android-webview.mjs';
 
 const title=process.argv.find(arg=>arg.startsWith('--track='))?.slice(8)??'Beatmaker-Cue-QA-180s';
 const baseline=process.argv.includes('--baseline');
 const dice=process.argv.includes('--dice');
+const cold=process.argv.includes('--cold');
+const prepared=process.argv.includes('--prepared');
 assert(process.env.ANDROID_SERIAL,'Select the test device in ANDROID_SERIAL');
 assert(/\.(dice109test|latencyprobe)$/.test(process.env.ANDROID_APPLICATION_ID??''),
   'Set ANDROID_APPLICATION_ID to a separate test app, not the installed library');
@@ -21,7 +24,7 @@ const wait=async(fn,ms=16000)=>{
   }
 };
 try{
-  const test=await evaluate(`(async()=>{
+  const test=await evaluate(`window.__startupRequest=(async()=>{
     const stores=__pluginStores,tracks=await __pluginInvoke('localMedia');
     const track=tracks.findLast(t=>t.title===${JSON.stringify(title)});
     if(!track)return null;
@@ -29,20 +32,35 @@ try{
     stores.player.setState({repeat:'one',autoRadio:false});
     stores.player.getState().setVolume(.18);
     document.querySelector('a[href="/cues"]')?.click();
-    const cues=stores.cues.getState(),pads=[.82,.11,.48,.64].map(fraction=>fraction*track.duration);
-    cues.setBank('A');cues.setTrack(track.id);
+    const cues=stores.cues.getState(),pads=Array.from({length:16},(_,index)=>(.82+index*.137)%1*track.duration);
+    cues.setBank('J');cues.setTrack(track.id);
     if(${dice})cues.clearBank();
     else pads.forEach((position,n)=>cues.setCue(n+1,position));
-    window.__startupSamples={start:performance.now(),peaks:null,coarse:null,firstAudio:null,firstPaint:null,trackId:track.id};
+    window.__startupSamples={start:performance.now(),peaks:null,complete:null,unscannedBlocks:0,firstAudio:null,firstPaint:null,trackId:track.id};
     const log=window.__startupSamples;
-    const countPeaks=wave=>(wave?.peaks??[]).filter(value=>value>.001).length;
     const time=()=>Math.round(performance.now()-log.start);
+    const countPeaks=wave=>(wave?.peaks??[]).filter(value=>value>.001).length;
+    const inspect=wave=>{
+      if(!wave.ready||wave.trackId!==track.id||!wave.peaks?.length)return;
+      const count=countPeaks(wave);
+      if(!log.peaks&&count>0)log.peaks={ms:time(),count,progress:wave.progress};
+      if(!log.complete&&wave.progress===1)log.complete={ms:time(),count};
+      // The old preview repeated one amplitude across each broad tile.
+      // Real opening PCM can cover a few bins, but will not produce these
+      // repeated values in the unscanned portion of these AAC fixtures.
+      const beyondScan=Math.ceil(wave.progress*wave.peaks.length)+4;
+      let run=0;
+      for(let i=beyondScan;i<wave.peaks.length;i++){
+        run=wave.peaks[i]>.001&&wave.peaks[i]===wave.peaks[i-1]?run+1:0;
+        log.unscannedBlocks=Math.max(log.unscannedBlocks,run);
+      }
+    };
     const onOpening=event=>{
       const wave=event.detail;
       if(wave.trackId!==track.id)return;
       const count=countPeaks(wave);
       log.opening={ms:time(),count,progress:wave.progress};
-      if(!log.peaks&&count>0)log.peaks=log.opening;
+      inspect(wave);
       window.removeEventListener('plugin-song-waveform',onOpening);
     };
     window.__stopStartupObserver?.();
@@ -51,9 +69,7 @@ try{
     const observe=async()=>{
       try {
         const wave=await __pluginInvoke('waveform',{trackId:track.id});
-        const nonzero=countPeaks(wave);
-        if(!log.peaks&&nonzero>0)log.peaks={ms:time(),count:nonzero,progress:wave.progress};
-        if(!log.coarse&&nonzero>84)log.coarse={ms:time(),count:nonzero,progress:wave.progress};
+        inspect(wave);
         const canvas=document.querySelector('.cue-waveform canvas');
         if(!log.firstPaint&&canvas&&canvas.parentElement.dataset.waveformTrack===track.id&&
           canvas.getContext('2d')?.getImageData(0,Math.floor(canvas.height*.32),canvas.width,1)
@@ -61,11 +77,15 @@ try{
         const state=await __pluginInvoke('audio',{cmd:'snapshot'});
         if(!log.firstAudio&&state.trackId===track.id&&state.ready&&state.playing&&state.position>0){
           const ms=time(),current=await __pluginInvoke('waveform',{trackId:track.id});
-          log.firstAudio={ms,overviewProgress:current.progress,nonzero:countPeaks(current)};
+          const diagnostics=await __pluginInvoke('loadDiagnostics');
+          log.firstAudio={ms,overviewProgress:current.progress,nonzero:countPeaks(current),
+            readyCueHeads:diagnostics.readyCueHeads,cacheBytes:diagnostics.pcmCacheBytes,
+            requestToFirstRenderMs:diagnostics.requestToFirstRenderMs};
           if(!log.peaks&&log.firstAudio.nonzero>0)log.peaks={ms,count:log.firstAudio.nonzero,progress:current.progress};
         }
-        if(!log.coarse||!log.firstAudio||!log.firstPaint)setTimeout(()=>{if(window.__startupSamples===log)void observe();},22);
-      }catch{}
+      }catch{}finally{
+        if(!log.complete||!log.firstAudio||!log.firstPaint)setTimeout(()=>{if(window.__startupSamples===log)void observe();},22);
+      }
     };
     stores.player.getState().playList([track],0);
     void observe();
@@ -110,9 +130,10 @@ try{
   }finally{motion('UP',hitPoint);}
   const atRender=await evaluate(`Number(document.querySelector('.cue-waveform')?.dataset.waveformProgress??-1)`);
   const afterCache=await evaluate(`__pluginInvoke('loadDiagnostics')`);
-  await wait(()=>evaluate(`window.__startupSamples.coarse`),30000);
   await wait(()=>evaluate(`window.__startupSamples.firstPaint`));
-  const report={application,title,...(await evaluate(`window.__startupSamples`)),diceRoll,firstHit:{
+  await wait(()=>evaluate(`window.__startupSamples.complete`),90000);
+  await wait(()=>evaluate(`Number(document.querySelector('.cue-waveform')?.dataset.waveformProgress)===1`));
+  const report={application,title,cold,prepared,...(await evaluate(`window.__startupSamples`)),diceRoll,firstHit:{
     atTap,progressAtRender:atRender,position:rendered.position,cacheMisses:afterCache.cacheMisses-beforeCache.cacheMisses,
     nativeMs:after.fastCommandsRendered>before.fastCommandsRendered?after.lastFastCommandToRenderMs:null,
     nativeAccepted:after.fastCommandsAccepted>before.fastCommandsAccepted,
@@ -121,13 +142,18 @@ try{
   if(!baseline){
     assert(report.firstAudio.nonzero>0&&report.opening?.count>0,'Native audio started without publishing real waveform peaks');
     assert(report.firstPaint.ms-report.firstAudio.ms<=450,'The WebView did not paint the waveform when playback started');
-    assert(report.coarse.ms-report.firstAudio.ms<=2300,'Most of the overview stayed blank');
-    assert(atTap.progress<1&&atRender<1,'Test must trigger the saved cue before the overview is complete');
-    if(dice)assert(diceRoll.ms<4500&&diceRoll.progress<1,'The first dice roll waited on the full waveform');
+    assert(report.unscannedBlocks<8,'The waveform stretched a preview peak over unscanned audio');
+    assert(report.complete.count>900,'The final waveform was missing audio present throughout the fixture');
+    assert(report.complete.ms-report.firstAudio.ms<=3000,'The full waveform did not arrive promptly');
+    if(cold)assert(report.peaks.progress<1,'Expected a cold load with no ready waveform');
+    if(prepared)assert.equal(report.opening.progress,1,'A prepared overview was not ready at playback');
+    if(dice)assert(diceRoll.ms<1500,'The first dice roll was slow');
+    else assert.equal(report.firstAudio.readyCueHeads,16,'The saved cue bank was not fully buffered at playback startup');
+    assert.equal(report.firstAudio.cacheBytes,16*1024*1024,'The stereo PCM cache size changed');
     assert(report.firstHit.nativeAccepted&&report.firstHit.nativeMs!=null&&report.firstHit.nativeMs<350,'First cue was not rendered promptly by the native pad path');
     assert.equal(report.firstHit.cacheMisses,0,'First cue interrupted playback while loading');
   }
 }finally{
-  try{await evaluate(`window.__stopStartupObserver?.();window.__startupSamples=null;__pluginStores.player.getState().status==="playing"&&__pluginStores.player.getState().toggle();`);}catch{}
+  try{await evaluate(`window.__stopStartupObserver?.();window.__startupRequest=null;window.__startupSamples=null;__pluginStores.player.getState().status==="playing"&&__pluginStores.player.getState().toggle();`);}catch{}
   close();
 }

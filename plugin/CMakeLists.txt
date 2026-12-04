@@ -146,7 +146,20 @@ if(ANDROID)
         target_compile_definitions(BeatmakerCues PUBLIC BEATMAKER_ANDROID_LATENCY_PROBE=1)
     endif()
     target_sources(BeatmakerCues PRIVATE Source/AndroidCodec.cpp)
-    target_link_libraries(BeatmakerCues PRIVATE mediandk)
+    find_program(BEATMAKER_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+    set(aacSource "${CMAKE_CURRENT_SOURCE_DIR}/Android/aac")
+    set(aacBuild "${CMAKE_CURRENT_BINARY_DIR}/android-aac")
+    set(aacLibrary "${aacBuild}/aarch64-linux-android/release/libbeatmaker_aac.a")
+    add_custom_command(OUTPUT "${aacLibrary}"
+        COMMAND "${BEATMAKER_CARGO}" build --locked --release --target aarch64-linux-android
+            --manifest-path "${aacSource}/Cargo.toml" --target-dir "${aacBuild}"
+        DEPENDS "${aacSource}/Cargo.toml" "${aacSource}/Cargo.lock" "${aacSource}/src/lib.rs"
+        COMMENT "Building the Android AAC-LC decoder"
+        VERBATIM)
+    add_custom_target(AndroidAacDecoder DEPENDS "${aacLibrary}")
+    add_dependencies(BeatmakerCues AndroidAacDecoder)
+    target_link_libraries(BeatmakerCues PRIVATE "${aacLibrary}" mediandk)
+    target_link_options(BeatmakerCues_Standalone PRIVATE "LINKER:--exclude-libs,libbeatmaker_aac.a")
     target_sources(BeatmakerCues_Standalone PRIVATE Source/AndroidStandalone.cpp Source/AndroidAudioOutput.cpp)
     # Android discovers juce_CreateApplication via dlsym during Java startup.
     # Unlike desktop entrypoints, that symbol must remain dynamically visible.

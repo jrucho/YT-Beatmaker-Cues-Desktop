@@ -58,6 +58,19 @@ def prepare = tasks.register('prepareStandaloneSources') {
         copy { from new File(repository,'plugin/Assets/AppIcon.png'); into layout.buildDirectory.dir('generated/standaloneRes/drawable'); rename { 'app_icon.png' } }
         copy { from new File(repository,'LICENSE'),new File(repository,'THIRD_PARTY_NOTICES.md'),new File(repository,'plugin/AGPL-3.0.txt'),new File(repository,'plugin/Source/dsp/WebKit-LICENSE.txt'); into layout.buildDirectory.dir('generated/standaloneAssets/licenses') }
         copy { from juce; include 'LICENSE*'; into layout.buildDirectory.dir('generated/standaloneAssets/licenses/JUCE') }
+        def cargo = new ByteArrayOutputStream()
+        exec {
+            workingDir new File(repository, 'plugin/Android/aac')
+            commandLine 'cargo', 'metadata', '--locked', '--format-version', '1'
+            standardOutput = cargo
+        }
+        new groovy.json.JsonSlurper().parseText(cargo.toString('UTF-8')).packages.findAll { it.source != null }.each { dependency ->
+            copy {
+                from new File(dependency.manifest_path).parentFile
+                include 'LICENSE*', 'COPYING*', 'NOTICE*'
+                into layout.buildDirectory.dir("generated/standaloneAssets/licenses/${dependency.name}-${dependency.version}")
+            }
+        }
     }
 }
 tasks.configureEach { if (name == 'preBuild' || name.startsWith('configureCMake') || name.startsWith('buildCMake')) dependsOn prepare }

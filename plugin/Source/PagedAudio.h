@@ -33,7 +33,7 @@ public:
     bool prepareRange(double from,double to); // Audio thread only, no IO/locks/allocation.
     bool prepareCueJump(double from,double to); // Audio thread; does not move the playback window.
     void clearCueJump() {jumpRange.store(0);}
-    bool warmCueHeads(const std::vector<double>& seconds,const std::function<bool()>& cancelled = {});
+    bool warmCueHeads(const std::vector<double>& seconds,const std::function<bool()>& cancelled = {},bool includeContinuation=false);
    #if JUCE_ANDROID
     // Available at publication, from the same pages that start playback.
     const beatmaker::WaveformPeaks& initialWaveform() const {return openingPeaks;}

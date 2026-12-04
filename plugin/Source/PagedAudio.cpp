@@ -56,6 +56,11 @@ PagedAudio::PagedAudio(std::unique_ptr<juce::AudioFormatReader> source,int start
     requestedRange.store(((juce::uint64)first<<32)|(juce::uint32)first);
     std::array<int,pageSlots> wanted{};int count=0;
     for(int page=juce::jmax(0,first-1);page<=juce::jmin(pageCount-1,first+2);++page)wanted[(size_t)count++]=page;
+   #if JUCE_ANDROID
+    // A resumed song can hit a cue near the end and wrap immediately.
+    for(int page=0;page<juce::jmin(4,pageCount);++page)
+        if(std::find(wanted.begin(),wanted.begin()+count,page)==wanted.begin()+count)wanted[(size_t)count++]=page;
+   #endif
     for(int i=0;i<count;++i){
         const int page=wanted[(size_t)i];
         if(!load(page,wanted,count))throw std::runtime_error("Cannot decode the initial audio pages");
@@ -141,7 +146,7 @@ int PagedAudio::readyCueHeads(int bank) const {
     return ready;
 }
 
-bool PagedAudio::warmCueHeads(const std::vector<double>& seconds,const std::function<bool()>& cancelled){
+bool PagedAudio::warmCueHeads(const std::vector<double>& seconds,const std::function<bool()>& cancelled,bool includeContinuation){
     // This is a temporary cache hint, not a cue edit. The WebView only commits
     // the cues after this succeeds and it has checked the song/bank again.
     if(seconds.empty())return true;
@@ -153,7 +158,8 @@ bool PagedAudio::warmCueHeads(const std::vector<double>& seconds,const std::func
         // Ready means the attack, pitch history and enough continuation for
         // the decoder to adopt this as the new playback window. The ordinary
         // saved-bank hints extend it further in the background.
-        const int headEnd=juce::jmin(cueLastPage(frame),(int)(((juce::int64)frame+(int)std::ceil(rate*.45))/pageFrames));
+        const int headEnd=includeContinuation?cueLastPage(frame):
+            juce::jmin(cueLastPage(frame),(int)(((juce::int64)frame+(int)std::ceil(rate*.45))/pageFrames));
         for(int page=cueFirstPage(frame);page<=headEnd;++page)pagesToWarm.push_back(page);
     }
     std::sort(pagesToWarm.begin(),pagesToWarm.end());

@@ -15,6 +15,52 @@
 
 namespace {
 juce::var waveformObject(std::initializer_list<std::pair<juce::Identifier,juce::var>> fields){auto* value=new juce::DynamicObject;for(const auto& field:fields)value->setProperty(field.first,field.second);return juce::var(value);}
+juce::String waveformKey(const juce::String& path,const juce::File& file){
+    return path+juce::String(file.getSize())+juce::String(file.getLastModificationTime().toMilliseconds());
+}
+// Android's new AAC decoder renders the same timeline, but calculate new
+// zero crossings from its PCM. Older exact peaks are still valid overviews.
+#if JUCE_ANDROID
+constexpr int transientSchema=2;
+#else
+constexpr int transientSchema=1;
+#endif
+
+// Called with the waveform lock held. A legacy cache can have valid peaks
+// without a usable attack index.
+void restoreSongWaveform(CueProcessor::Sample::Waveform& wave,const juce::File& cache,juce::int64 frames,double rate){
+    const auto saved=juce::JSON::parse(cache.loadFileAsString());
+    if((juce::int64)saved["frames"]!=frames)return;
+    if(wave.framesRead!=frames){
+        const auto peakData=saved["peaks"];
+        const auto* array=peakData.getArray();
+        if(!array||array->size()!=(int)wave.peaks.size())return;
+        beatmaker::WaveformPeaks peaks;
+        for(int index=0;index<array->size();++index){
+            const double peak=(double)(*array)[index];
+            if(!std::isfinite(peak)||peak<0||peak>std::numeric_limits<float>::max())return;
+            peaks[(size_t)index]=(float)peak;
+        }
+        wave.peaks=peaks;
+        wave.framesRead=frames;
+    }
+    if((int)saved["transientSchema"]!=transientSchema||(double)saved["rate"]!=rate)return;
+    const auto cueData=saved["transients"];
+    const auto* array=cueData.getArray();
+    if(!array||array->size()>4096)return;
+    std::vector<double> positions;
+    positions.reserve((size_t)array->size());
+    for(const auto& value:*array){
+        if(!value.isDouble()&&!value.isInt()&&!value.isInt64())return;
+        const double seconds=(double)value;
+        if(!std::isfinite(seconds)||seconds<0||seconds>=frames/rate||
+           (!positions.empty()&&seconds<=positions.back()))return;
+        positions.push_back(seconds);
+    }
+    wave.transients=std::move(positions);
+    wave.state=CueProcessor::Sample::Waveform::State::complete;
+}
+
 juce::var fxStateValue(const beatmaker::dsp::FxState& state){
     auto* value=new juce::DynamicObject;value->setProperty("schema",1);value->setProperty("enabled",state.enabled);value->setProperty("padActive",state.padActive);value->setProperty("multi",state.multi);value->setProperty("held",state.held);value->setProperty("x",state.x);value->setProperty("y",state.y);
     juce::Array<juce::var> effects;for(const auto type:state.effects)effects.add(juce::String(beatmaker::dsp::effectNames[(int)type].data()));value->setProperty("effects",effects);return juce::var(value);
@@ -134,6 +180,9 @@ CueProcessor::~CueProcessor() {
     if(queueThread.joinable())queueThread.join();
     try{saveLoopers();}catch(...) {}
     loaders.removeAllJobs(true, -1);
+   #if JUCE_ANDROID
+    waveformPrefetch.removeAllJobs(true,-1);
+   #endif
     waveformWorkers.removeAllJobs(true,-1);
     padSampleLoaders.removeAllJobs(true,-1);
     networkWorkers.removeAllJobs(true,-1);
@@ -769,8 +818,8 @@ void CueProcessor::publish(std::unique_ptr<Sample> sample, int generation, bool 
     if(!sample->paged&&sample->frames()>0){
         // Audio already in RAM can supply the exact overview before playback
         // without waiting for the transient detector to scan it.
-        beatmaker::addWaveformPeaks(sample->waveform.peaks,sample->audio,0,0,sample->frames(),sample->frames());
-        sample->waveform.framesRead=sample->frames();
+        beatmaker::addWaveformPeaks(sample->waveform->peaks,sample->audio,0,0,sample->frames(),sample->frames());
+        sample->waveform->framesRead=sample->frames();
     }
    #endif
     bool automatic=false;
@@ -881,13 +930,17 @@ void CueProcessor::decodeFile(const juce::File& input,bool preserveCues,int gene
             auto sample = std::make_unique<Sample>();
             sample->rate = reader->sampleRate;
             sample->path = file.getFullPathName();
-            if(reader->lengthInSamples>PagedAudio::residentFrameLimit||reader->getFormatName()=="Android MediaCodec"){
+            if(reader->lengthInSamples>PagedAudio::residentFrameLimit
+               #if JUCE_ANDROID
+                ||isAndroidStreamReader(*reader)
+               #endif
+            ){
                 const auto pcmStarted=juce::Time::getMillisecondCounterHiRes();
                 const int start=(int)juce::jlimit(0.0,(double)reader->lengthInSamples-1,restorePosition.load()*reader->sampleRate);
                 try{
                    #if JUCE_ANDROID
-                    // Give the paging worker the saved bank as soon as the
-                    // first playback pages exist, not after the UI polls it.
+                    // Read the correct bank for both ordinary loads and an
+                    // incoming track that is still being prepared for handover.
                     int bank=0;
                     PagedAudio::CueTimes saved{};
                     saved.fill(-1);
@@ -904,8 +957,27 @@ void CueProcessor::decodeFile(const juce::File& input,bool preserveCues,int gene
                             for(int pad=0;pad<16;++pad)saved[(size_t)pad]=active[(size_t)pad].load();
                         }
                     }
+                    const bool slowReader=androidReaderUsesMediaCodec(*reader);
                     sample->paged=std::make_unique<PagedAudio>(std::move(reader),start,bank,&saved);
-                    sample->waveform.peaks=sample->paged->initialWaveform();
+                    const auto key=waveformKey(sample->path,file);
+                    sample->waveform=waveformForFile(key);
+                    {
+                        std::lock_guard<std::mutex> lock(sample->waveform->mutex);
+                        if(sample->waveform->state==Sample::Waveform::State::idle)
+                            restoreSongWaveform(*sample->waveform,songWaveformCache(key),sample->frames(),sample->rate);
+                    }
+                    // Warm the active bank before the first audio callback.
+                    // A slow or unavailable cue still uses the pending jump
+                    // path, so it cannot silence the current audio.
+                    std::vector<double> heads;
+                    const double last=(sample->frames()-1)/sample->rate;
+                    for(const auto time:saved)
+                        if(std::isfinite(time)&&time>=0)heads.push_back(juce::jmin(time,last));
+                    const auto warmUntil=juce::Time::getMillisecondCounterHiRes()+250;
+                    sample->paged->warmCueHeads(heads,[this,generation,warmUntil]{
+                        return stopQueue.load()||generation!=loadGeneration.load()||
+                               juce::Time::getMillisecondCounterHiRes()>warmUntil;
+                    },!slowReader);
                    #else
                     sample->paged=std::make_unique<PagedAudio>(std::move(reader),start);
                    #endif
@@ -1137,84 +1209,111 @@ std::shared_ptr<CueProcessor::Sample> CueProcessor::songForAnalysis(const juce::
 
 void CueProcessor::startSongAnalysis(const std::shared_ptr<Sample>& sample, int generation) {
     if (stopQueue.load() || audioGeneration() != generation || published.load() != sample.get() || backgroundPlayback.load()) return;
-    auto& wave = sample->waveform;
+    auto& wave = *sample->waveform;
     std::lock_guard<std::mutex> lock(wave.mutex);
-    if (wave.state != Sample::Waveform::State::idle) return;
    #if JUCE_ANDROID
-    wave.previewScanned = false;
+    wave.playback=sample;
    #endif
+    if (wave.state != Sample::Waveform::State::idle) return;
     wave.state = Sample::Waveform::State::running;
     waveformWorkers.addJob([this,sample,generation]{analyzeSong(sample,generation);});
 }
 
 void CueProcessor::analyzeSong(const std::shared_ptr<Sample>& sample, int generation) {
-    using State = Sample::Waveform::State;
-    auto& wave = sample->waveform;
     const auto obsolete = [&] {
         return stopQueue.load() || audioGeneration() != generation || published.load() != sample.get() || backgroundPlayback.load();
     };
+    scanSong(*sample->waveform,sample.get(),sample->path,{},obsolete);
+}
+
+juce::File CueProcessor::songWaveformCache(const juce::String& key) const {
+    return libraryStore.mediaDirectory().getChildFile("Waveforms").getChildFile(juce::String::toHexString(key.hashCode64())+".json");
+}
+
+#if JUCE_ANDROID
+std::shared_ptr<CueProcessor::Sample::Waveform> CueProcessor::waveformForFile(const juce::String& key){
+    std::lock_guard<std::mutex> lock(waveformSourcesMutex);
+    for(auto it=waveformSources.begin();it!=waveformSources.end();){
+        if(it->second.expired())it=waveformSources.erase(it);
+        else ++it;
+    }
+    auto& entry=waveformSources[key];
+    if(auto existing=entry.lock())return existing;
+    auto wave=std::make_shared<Sample::Waveform>();
+    entry=wave;
+    return wave;
+}
+
+void CueProcessor::prefetchSongWaveform(const juce::File& file,std::function<bool()> cancelled){
+    waveformPrefetch.addJob([this,file,cancelled=std::move(cancelled)]{
+        // Skip queued work that is no longer relevant. Once a scan starts,
+        // the player can join it even if selecting the song changes the queue.
+        // An import returns from the Android picker while the app can still
+        // be marked backgrounded. Its waveform work should survive that handoff.
+        const auto obsolete=[this]{return stopQueue.load();};
+        if(obsolete()||(cancelled&&cancelled())||!file.existsAsFile())return;
+        try{
+            const auto path=file.getFullPathName(),key=waveformKey(path,file);
+            auto wave=waveformForFile(key);
+            juce::AudioFormatManager formats;
+            formats.registerBasicFormats();
+            juce::String error;
+            auto reader=mediaReader(formats,file,error,obsolete);
+            if(!reader||reader->lengthInSamples<2||reader->lengthInSamples>PagedAudio::maxFrames||
+               !std::isfinite(reader->sampleRate)||reader->sampleRate<1000||reader->sampleRate>384000||reader->numChannels<1)return;
+            if(reader->lengthInSamples<=PagedAudio::residentFrameLimit&&!isAndroidStreamReader(*reader))return;
+            {
+                std::lock_guard<std::mutex> lock(wave->mutex);
+                if(wave->state!=Sample::Waveform::State::idle)return;
+                wave->state=Sample::Waveform::State::running;
+            }
+            scanSong(*wave,nullptr,path,std::move(reader),obsolete);
+        }catch(const std::exception& e){
+            juce::Logger::outputDebugString(juce::String("Preparing song waveform: ")+e.what());
+        }
+    });
+}
+#endif
+
+void CueProcessor::scanSong(Sample::Waveform& wave,const Sample* sample,const juce::String& path,
+                            std::unique_ptr<juce::AudioFormatReader> reader,const std::function<bool()>& obsolete){
+    using State=Sample::Waveform::State;
     const auto finish = [&](State state, std::vector<double> positions = {}) {
         {
             std::lock_guard<std::mutex> lock(wave.mutex);
             wave.state = state;wave.transients = std::move(positions);wave.previewTransients.clear();
+           #if JUCE_ANDROID
+            wave.previewRequested = false;
+            wave.previewScanned = false;
+           #endif
         }
         wave.changed.notify_all();
     };
     if (obsolete()) { finish(State::idle); return; }
     bool completed=false;
     try {
-        constexpr int schema = 1;
-        const auto length = (juce::int64)sample->frames();
-        const double rate = sample->rate;
-        const int channels = sample->channels();
-        const bool hasFile = juce::File::isAbsolutePath(sample->path);
-        const auto file = hasFile ? juce::File(sample->path) : juce::File{};
-        const auto cacheKey = sample->path + juce::String(file.getSize()) + juce::String(file.getLastModificationTime().toMilliseconds());
-        const auto cache = libraryStore.mediaDirectory().getChildFile("Waveforms").getChildFile(juce::String::toHexString(cacheKey.hashCode64()) + ".json");
-        const auto saved = hasFile ? juce::JSON::parse(cache.loadFileAsString()) : juce::var{};
+        const auto length = sample ? (juce::int64)sample->frames() : reader->lengthInSamples;
+        const double rate = sample ? sample->rate : reader->sampleRate;
+        const int channels = sample ? sample->channels() : juce::jmin(2,(int)reader->numChannels);
+        const bool hasFile = juce::File::isAbsolutePath(path);
+        const auto file = hasFile ? juce::File(path) : juce::File{};
+        const auto cacheKey = waveformKey(path,file);
+        const auto cache = songWaveformCache(cacheKey);
         beatmaker::WaveformPeaks peaks{};
-        bool cachedPeaks = false;
+        bool cachedPeaks;
         {
             const std::lock_guard<std::mutex> lock(wave.mutex);
-            if(wave.framesRead==length){peaks=wave.peaks;cachedPeaks=true;}
-        }
-        if (!cachedPeaks && (juce::int64)saved["frames"] == length) {
-            const auto peakData = saved["peaks"];
-            if (const auto* array = peakData.getArray(); array && array->size() == (int)peaks.size()) {
-                cachedPeaks = true;
-                for (int i = 0; i < array->size(); ++i) {
-                    const double peak = (double)(*array)[i];
-                    if (!std::isfinite(peak) || peak < 0 || peak > std::numeric_limits<float>::max()) { cachedPeaks = false; break; }
-                    peaks[(size_t)i] = (float)peak;
-                }
-                if (cachedPeaks) {
-                    const std::lock_guard<std::mutex> lock(wave.mutex);
-                    wave.peaks = peaks;wave.framesRead = length;
-                } else peaks.fill(0);
+            if(hasFile)restoreSongWaveform(wave,cache,length,rate);
+            if(wave.state==State::complete){
+                wave.changed.notify_all();
+                return;
             }
+            cachedPeaks=wave.framesRead==length;
+            if(cachedPeaks)peaks=wave.peaks;
         }
-        if (cachedPeaks && (int)saved["transientSchema"] == schema && (double)saved["rate"] == rate) {
-            const auto cueData = saved["transients"];
-            if (const auto* array = cueData.getArray(); array && array->size() <= 4096) {
-                std::vector<double> positions;
-                positions.reserve((size_t)array->size());
-                for (const auto& value : *array) {
-                    const double seconds = (double)value;
-                    if (!value.isDouble() && !value.isInt() && !value.isInt64()) break;
-                    if (!std::isfinite(seconds) || seconds < 0 || seconds >= length/rate ||
-                        (!positions.empty() && seconds <= positions.back())) break;
-                    positions.push_back(seconds);
-                }
-                if ((int)positions.size() == array->size()) {
-                    finish(obsolete() ? State::idle : State::complete,std::move(positions));
-                    return;
-                }
-            }
-        }
-        std::unique_ptr<juce::AudioFormatReader> reader;
         juce::AudioBuffer<float> chunk;
         constexpr int chunkSize = 65536;
-        if (sample->paged) {
+        if (!reader && sample && sample->paged) {
             if (!hasFile) throw std::runtime_error("No source file for streamed waveform");
             juce::AudioFormatManager formats;
             formats.registerBasicFormats();
@@ -1222,26 +1321,33 @@ void CueProcessor::analyzeSong(const std::shared_ptr<Sample>& sample, int genera
             reader = mediaReader(formats,file,error,obsolete);
             if (!reader || reader->lengthInSamples != length || reader->sampleRate != rate || reader->numChannels == 0)
                 throw std::runtime_error("Cannot read the current song waveform");
-            chunk.setSize(channels,chunkSize);
         }
+        if(reader)chunk.setSize(channels,chunkSize);
        #if JUCE_ANDROID
-        const bool mediaCodec=reader&&reader->getFormatName()=="Android MediaCodec";
-        if (mediaCodec && length > rate*10) {
-            // Visit the whole timeline in stages. Paint the peaks from each
-            // window now and release enough real attacks for a roll as soon
-            // as they're available; neither needs the sequential scan to end.
+        const bool streamed=reader&&isAndroidStreamReader(*reader);
+        const auto cachePcm=[&](int offset,int count){
+            if(!androidReaderUsesMediaCodec(*reader))return;
+            std::shared_ptr<Sample> playback;
+            {
+                const std::lock_guard<std::mutex> lock(wave.mutex);
+                playback=wave.playback.lock();
+            }
+            if(playback&&playback->paged)playback->paged->cacheDecodedAudio(chunk,offset,count);
+        };
+        const auto prepareDicePreview = [&] {
+            // The dice can use real attacks from across the song before the
+            // sequential scan finishes. Only seek these windows on demand.
             constexpr int maxWindows=24,pageFrames=PagedAudio::pageFrames;
             const int frames=(int)std::ceil(rate*.86/pageFrames)*pageFrames;
             if(frames>chunkSize)chunk.setSize(channels,frames);
             const int windows=(int)juce::jlimit((juce::int64)4,(juce::int64)maxWindows,length/(frames+pageFrames));
-            beatmaker::WaveformPeaks coarse{};
             std::vector<int> spacing((size_t)windows,windows);
             std::mt19937 generator((std::uint32_t)cacheKey.hashCode());
             std::vector<double> preview;
             // Each pass visits new, interleaved positions, starting with a
             // widely spaced preview instead of decoding the introduction first.
             for(int i=0;i<windows;++i){
-                if(obsolete()){finish(State::idle);return;}
+                if(obsolete())return;
                 const auto chosen=std::max_element(spacing.begin(),spacing.end());
                 const int tile=(int)(chosen-spacing.begin());
                 *chosen=-1;
@@ -1254,19 +1360,12 @@ void CueProcessor::analyzeSong(const std::shared_ptr<Sample>& sample, int genera
                 if(last<first)continue;
                 const auto start=std::uniform_int_distribution<juce::int64>(first,last)(generator)*pageFrames;
                 if(!reader->read(&chunk,0,frames,start,true,channels>1))break;
-                sample->paged->cacheDecodedAudio(chunk,(int)start,frames);
-                if(!cachedPeaks){
-                    // One measured envelope value for this coarse time bin;
-                    // the full scan replaces it with exact peaks, never cues.
-                    const float peak=chunk.getMagnitude(0,frames);
-                    std::fill(coarse.begin()+tile*coarse.size()/windows,coarse.begin()+(tile+1)*coarse.size()/windows,peak);
-                }
+                cachePcm((int)start,frames);
                 beatmaker::TransientCues local(rate,frames);
                 local.push(chunk.getReadPointer(0),channels>1?chunk.getReadPointer(1):nullptr,frames);
                 for(const double cue:local.positions())if(cue>=.05&&cue+.45<frames/rate)preview.push_back(start/rate+cue);
                 {
                     std::lock_guard<std::mutex> lock(wave.mutex);
-                    if(!cachedPeaks)wave.previewPeaks=coarse;
                     if(i>=7){
                         std::sort(preview.begin(),preview.end());
                         wave.previewTransients=preview;
@@ -1283,16 +1382,28 @@ void CueProcessor::analyzeSong(const std::shared_ptr<Sample>& sample, int genera
                 wave.previewScanned=true;
             }
             wave.changed.notify_all();
-        }
+        };
        #endif
         beatmaker::TransientCues analysis(rate,length);
         for (juce::int64 offset = 0; offset < length;) {
             if (obsolete()) { finish(State::idle); return; }
+           #if JUCE_ANDROID
+            if (streamed && length > rate*10 &&
+                (androidReaderUsesMediaCodec(*reader)||length-offset>rate*15)) {
+                bool previewRequested;
+                {
+                    const std::lock_guard<std::mutex> lock(wave.mutex);
+                    previewRequested = wave.previewRequested && !wave.previewScanned;
+                }
+                if (previewRequested) prepareDicePreview();
+                if (obsolete()) { finish(State::idle); return; }
+            }
+           #endif
             const int count = (int)juce::jmin((juce::int64)chunkSize,length-offset);
             if (reader && !reader->read(&chunk,0,count,offset,true,channels>1))
                 throw std::runtime_error("Cannot decode waveform audio");
            #if JUCE_ANDROID
-            if(mediaCodec)sample->paged->cacheDecodedAudio(chunk,(int)offset,count);
+            if(streamed)cachePcm((int)offset,count);
            #endif
             const auto& pcm = reader ? chunk : sample->audio;
             const int start = reader ? 0 : (int)offset;
@@ -1300,16 +1411,10 @@ void CueProcessor::analyzeSong(const std::shared_ptr<Sample>& sample, int genera
             if (!cachedPeaks) {
                 beatmaker::addWaveformPeaks(peaks,pcm,start,offset,count,length);
                 const std::lock_guard<std::mutex> lock(wave.mutex);
-               #if JUCE_ANDROID
-                // Preserve the real first-playback peaks (which may be from a
-                // seek deep into the song) until the scan reaches them.
-                if(offset+count<length){
-                    const auto known=(size_t)((offset+count-1)*(juce::int64)peaks.size()/length+1);
-                    std::copy_n(peaks.begin(),known,wave.peaks.begin());
-                }else
-               #endif
-                wave.peaks = peaks;
-                wave.framesRead = offset+count;
+                if(offset+count>=wave.framesRead){
+                    wave.peaks = peaks;
+                    wave.framesRead = offset+count;
+                }
             }
             offset += count;
         }
@@ -1318,13 +1423,13 @@ void CueProcessor::analyzeSong(const std::shared_ptr<Sample>& sample, int genera
         // Wake the dice before serializing the optional cache file.
         finish(State::complete,positions);
         completed=true;
-        if (hasFile && !obsolete() && file.existsAsFile()) {
+        if (hasFile && !obsolete() && file.existsAsFile() && waveformKey(path,file)==cacheKey) {
             juce::Array<juce::var> peakData, cueData;
             for (const auto peak : peaks) peakData.add(peak);
             for (const auto seconds : positions) cueData.add(seconds);
             cache.getParentDirectory().createDirectory();juce::TemporaryFile temporary(cache);
             if (temporary.getFile().replaceWithText(juce::JSON::toString(waveformObject({
-                    {"frames",length},{"rate",rate},{"peaks",peakData},{"transientSchema",schema},{"transients",cueData}
+                    {"frames",length},{"rate",rate},{"peaks",peakData},{"transientSchema",transientSchema},{"transients",cueData}
                 }),true))) temporary.overwriteTargetFileWithTemporary();
         }
     } catch (const std::exception& e) {
@@ -1345,18 +1450,18 @@ juce::var CueProcessor::waveformSnapshot(const juce::String& expectedTrack) {
     );
     if (!sample) return waveformObject({{"trackId",id},{"ready",false},{"peaks",juce::Array<juce::var>{}},{"progress",0.0}});
     startSongAnalysis(sample,generation);
-    const auto& wave = sample->waveform;
-    std::lock_guard<std::mutex> lock(sample->waveform.mutex);
+    auto& wave = *sample->waveform;
+    std::lock_guard<std::mutex> lock(wave.mutex);
     juce::Array<juce::var> peaks;
    #if JUCE_ANDROID
     const auto known=(size_t)(wave.framesRead*(juce::int64)wave.peaks.size()/sample->frames());
    #endif
-    for(size_t i=0;i<wave.peaks.size();++i){
-        float value=wave.peaks[i];
+    for(size_t index=0;index<wave.peaks.size();++index){
+        float peak=wave.peaks[index];
        #if JUCE_ANDROID
-        if(i>=known)value=juce::jmax(value,wave.previewPeaks[i]);
+        if(sample->paged&&index>=known)peak=juce::jmax(peak,sample->paged->initialWaveform()[index]);
        #endif
-        peaks.add(value);
+        peaks.add(peak);
     }
     return waveformObject({{"trackId",id},{"path",sample->path},{"ready",true},{"peaks",peaks},
                            {"progress",(double)wave.framesRead/sample->frames()},{"duration",sample->frames()/sample->rate}});
@@ -1606,8 +1711,13 @@ void CueProcessor::loadRemote(const juce::String& link, double startAt, juce::St
             else {part.deleteFile();if(error.isEmpty())error="Audio download cancelled or too large";}
         }
         }
+        if(prefetch){
+           #if JUCE_ANDROID
+            if(error.isEmpty())prefetchSongWaveform(file,cancelDownload);
+           #endif
+            return;
+        }
         if(generation!=loadGeneration.load())return;
-        if(prefetch)return;
         loadDownloadMs.store(juce::Time::getMillisecondCounterHiRes()-downloadStarted);
         if(error.isEmpty()){decodeFile(file,true,generation);return;}
         failLoad(error,generation);
@@ -1753,8 +1863,11 @@ juce::var CueProcessor::transientCues(const juce::var& request, int generation, 
     std::vector<double> choices;
     {
         using State = Sample::Waveform::State;
-        auto& wave = sample->waveform;
+        auto& wave = *sample->waveform;
         std::unique_lock<std::mutex> lock(wave.mutex);
+       #if JUCE_ANDROID
+        if (wave.state == State::running) wave.previewRequested = true;
+       #endif
         const auto previewReady=[&]{
            #if JUCE_ANDROID
             return wave.previewTransients.size()>=(size_t)desired || (wave.previewScanned&&!wave.previewTransients.empty());
@@ -1887,7 +2000,11 @@ juce::var CueProcessor::importLocalAudio(const juce::URL& input){
     metadata->setProperty("id",id);metadata->setProperty("title",name.containsChar('.')?name.upToLastOccurrenceOf(".",false,false):name);metadata->setProperty("artist","Local audio");
     metadata->setProperty("duration",reader->lengthInSamples/reader->sampleRate);metadata->setProperty("path",destination.getFullPathName());
     metadata->setProperty("kind","song");metadata->setProperty("thumb","");metadata->setProperty("art","");
-    juce::var result(metadata);libraryStore.registerMedia(id,result);return result;
+    juce::var result(metadata);libraryStore.registerMedia(id,result);
+   #if JUCE_ANDROID
+    prefetchSongWaveform(destination);
+   #endif
+    return result;
     }catch(...){destination.deleteFile();throw;}
 }
 
@@ -2127,7 +2244,22 @@ void CueProcessor::runQueue(){
             auto track=cachedTrack(id);
             if(track.isVoid())track=resolveYouTubeTrack(id,cancelled);
             if(cancelled())continue;
-            if(!advancing){warmed=id;loadRemote(track["url"].toString(),0,id,true);continue;}
+            if(!advancing){
+                warmed=id;
+                const auto url=track["url"].toString();
+               #if JUCE_ANDROID
+                if(url.startsWith("beatmaker-local://")){
+                    prefetchSongWaveform(juce::File(track["path"].toString()),cancelled);
+                    continue;
+                }
+                if(url.startsWith("beatmaker-cache://")){
+                    prefetchSongWaveform(audioCacheFolder().getChildFile("song-"+id+".m4a"),cancelled);
+                    continue;
+                }
+               #endif
+                loadRemote(url,0,id,true);
+                continue;
+            }
             if(!overlap){const auto loop=tracks[next]["loop"];loopIn.store((double)loop["from"]);loopOut.store((double)loop["to"]);loopEnabled.store((bool)loop["on"]&&loopOut.load()>loopIn.load());}
             loadRemote(track["url"].toString(),0,id,false,true);if(!overlap&&manual>=0&&generation==queueGeneration.load())manualQueueIntent.store(-1);warmed.clear();
         }catch(const std::exception& error){

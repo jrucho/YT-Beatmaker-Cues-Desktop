@@ -7,6 +7,7 @@
 #include <mutex>
 #include <thread>
 #include <functional>
+#include <map>
 #include <optional>
 #include <vector>
 #include <signalsmith-stretch/signalsmith-stretch.h>
@@ -38,12 +39,14 @@ public:
             State state = State::idle;
             beatmaker::WaveformPeaks peaks{};
            #if JUCE_ANDROID
-            beatmaker::WaveformPeaks previewPeaks{};
+            std::weak_ptr<Sample> playback;
+            bool previewRequested=false;
             bool previewScanned=false;
            #endif
             std::vector<double> transients, previewTransients;
             juce::int64 framesRead = 0;
-        } waveform;
+        };
+        std::shared_ptr<Waveform> waveform = std::make_shared<Waveform>();
         juce::AudioBuffer<float> audio;
         std::unique_ptr<PagedAudio> paged;
         double rate = 44100; juce::String path;
@@ -208,6 +211,17 @@ private:
     std::shared_ptr<Sample> songForAnalysis(const juce::String& expectedTrack,int generation,juce::String* trackId=nullptr,bool requirePlayback=true);
     void startSongAnalysis(const std::shared_ptr<Sample>&, int generation);
     void analyzeSong(const std::shared_ptr<Sample>&, int generation);
+    void scanSong(Sample::Waveform&, const Sample*, const juce::String& path,
+                  std::unique_ptr<juce::AudioFormatReader>, const std::function<bool()>& obsolete);
+    juce::File songWaveformCache(const juce::String& key) const;
+   #if JUCE_ANDROID
+    std::shared_ptr<Sample::Waveform> waveformForFile(const juce::String& key);
+    void prefetchSongWaveform(const juce::File&, std::function<bool()> cancelled = {});
+    std::mutex waveformSourcesMutex;
+    std::map<juce::String,std::weak_ptr<Sample::Waveform>> waveformSources;
+    juce::ThreadPool waveformPrefetch{juce::ThreadPool::Options{}.withNumberOfThreads(1)
+                                      .withDesiredThreadPriority(juce::Thread::Priority::low)};
+   #endif
     void execute(const Command&);
     void hit(int bank, int pad, bool replace, float velocity);
     void triggerCue(double seconds,float velocity,int bank,int pad);

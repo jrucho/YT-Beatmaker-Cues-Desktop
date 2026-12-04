@@ -21,10 +21,15 @@ Pinned dependencies:
 | JUCE 8.0.12 | `29396c22c93392d6738e021b83196283d6e4d850` | AGPLv3 / commercial, including the notices for bundled dependencies |
 | Signalsmith Stretch | `88061fd4eda56a2353c5d65c74aa3f4ccf76f9da` | MIT |
 | Signalsmith Linear | `7bb1c8f36794d6980080ce817c91f8da8fe56a66` | MIT |
+| Symphonia (Android AAC-LC only) | `0.6.1`, with exact crates in `plugin/Android/aac/Cargo.lock` | MPL-2.0 |
 
 Read each dependency's license and notices in the source bundle's `Frameworks/`
 directory. JUCE's `LICENSE.md` also inventories the third-party code it contains.
 The GNU license text is at <https://www.gnu.org/licenses/agpl-3.0.txt>.
+The Android source bundle also contains the locked Rust crates under
+`Frameworks/AndroidAac`. Their source is available from <https://crates.io/>
+using the names, versions and checksums in `plugin/Android/aac/Cargo.lock`.
+The Android APK includes their license texts in `assets/licenses/`.
 
 The portable native dynamics processor adapts WebKit's
 `DynamicsCompressorKernel`/`DynamicsCompressor` at commit

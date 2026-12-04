@@ -6,15 +6,18 @@ MediaCodec and a bounded PCM page cache. Publishing the new cues before their
 audio was ready could send the first pad hit to an empty page. The transport
 would then fade to silence while the decoder sought to the cue.
 
-- One background task provides the waveform overview and zero-crossing index.
-  On Android, peaks from the first playback pages are available immediately.
-  Short windows spaced across the song fill in the coarse overview and find
-  the first cue candidates. The full scan refines the overview and index in
-  the background.
+- Android shows the real peaks from the opening playback pages and the areas
+  the waveform scan has finished. Import and queue prefetch can complete the
+  overview before playback, and the compact cache also serves repeat plays.
+- The Android reader decodes compatible AAC-LC MP4 files in-process with
+  Symphonia, keeping the same timeline for existing cues. Other formats use
+  the platform decoder. All reads and decoding stay off the audio thread.
 - A dice roll only shows new pads after their attacks and nearby playback
-  frames are buffered. Already decoded Android PCM can warm those frames
-  without a second slow codec seek. This uses a bounded temporary file,
-  leaves the original song alone, and keeps the 16 MiB stereo playback cache.
+  frames are buffered. On a cold scan, the dice can request short windows
+  across the song and find real attacks and zero crossings in each. Saved
+  cues in the selected bank are warmed before playback with a bounded wait.
+  Slowly decoded PCM can be reused from a bounded temporary file. The stereo
+  playback cache is still 16 MiB.
 - If any cue is cold, keep playing from the current position until the target
   audio is ready. It takes one press. A newer cue, a pause, or a song change
   cancels the pending jump.
@@ -36,7 +39,8 @@ test rolls three times and checks that the first touch to each tested pad
 reaches its new audio without a cache miss. The host timing includes adb and
 WebView inspection overhead; it is not a finger-to-speaker measurement.
 
-`node scripts/check-android-waveform-startup.mjs --track=<title>` also checks
-that real waveform peaks paint near the first audio and a saved pad plays
-before the scan finishes. Re-import a fresh test fixture and add `--dice` to
-check the first random roll and pad hit under the same conditions.
+`node scripts/check-android-waveform-startup.mjs --track=<title> --cold` also
+checks that only real waveform peaks paint at startup and that the selected
+saved bank is playable. Use an existing fixture without a prepared overview
+for `--cold`, or `--prepared` to check a completed import/queue overview.
+Use `--dice` to test the first random roll and pad hit.

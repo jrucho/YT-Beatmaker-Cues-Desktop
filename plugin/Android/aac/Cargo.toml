@@ -1,0 +1,15 @@
+[package]
+name = "beatmaker-aac"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+symphonia-codec-aac = "=0.6.1"
+symphonia-core = "=0.6.1"
+symphonia-format-isomp4 = "=0.6.1"

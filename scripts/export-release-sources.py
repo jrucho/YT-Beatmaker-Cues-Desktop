@@ -6,8 +6,10 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 
@@ -92,8 +94,24 @@ for repository, directory in [('juce-framework/JUCE', 'JUCE'), ('Signalsmith-Aud
                 add(archive, destination, member.linkname.encode(), symlink=True)
     if omitted:
         pins[-1]['omittedExampleSigningAssets'] = omitted
+record = {'version': version, 'sourceCommit': sha, 'workingTreeDirty': False, 'dependencies': pins}
+lockfile = root / 'plugin/Android/aac/Cargo.lock'
+if lockfile.is_file():
+    cargo = shutil.which('cargo') or str(Path.home() / '.cargo/bin/cargo')
+    with tempfile.TemporaryDirectory(dir=output) as temporary:
+        vendor = Path(temporary) / 'AndroidAac'
+        subprocess.run([cargo, 'vendor', '--locked', '--versioned-dirs',
+                        '--manifest-path', str(lockfile.with_name('Cargo.toml')), str(vendor)],
+                       check=True, stdout=subprocess.DEVNULL)
+        with zipfile.ZipFile(plugin_archive,'a') as archive:
+            for file in sorted(vendor.rglob('*')):
+                if file.is_file():
+                    add(archive, f'{plugin_name}/Frameworks/AndroidAac/{file.relative_to(vendor).as_posix()}',
+                        file.read_bytes(), bool(file.stat().st_mode & 0o111))
+    record['androidAac'] = {'lockfile': lockfile.relative_to(root).as_posix(),
+                            'sha256': hashlib.sha256(lockfile.read_bytes()).hexdigest()}
 metadata = output / f'Source-Build-{version}.json'
-metadata.write_text(json.dumps({'version': version, 'sourceCommit': sha, 'workingTreeDirty': False, 'dependencies': pins}, indent=2) + '\n')
+metadata.write_text(json.dumps(record, indent=2) + '\n')
 files = [output / (name + '.zip'), output / (name + '.tar.gz'), plugin_archive, metadata]
 (output / f'SHA256SUMS-Source-{version}.txt').write_text(''.join(hashlib.sha256(file.read_bytes()).hexdigest() + '  ' + file.name + '\n' for file in files))
 for file in files:

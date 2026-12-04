@@ -44,8 +44,12 @@ Install JDK 21 and Android command-line tools. Set `JAVA_HOME` and `ANDROID_HOME
 Install `platform-tools`, `platforms;android-36`, `build-tools;36.0.0`,
 `ndk;28.1.13356709` and `cmake;3.31.6` using
 `sdkmanager`; Gradle may also install its required build-tools version.
+Install Rust via rustup (1.85 or later) with `cargo` on `PATH`, then add the
+Android target. The in-process AAC decoder builds against the checked-in Cargo
+lockfile.
 
 ```sh
+rustup target add aarch64-linux-android
 python3 plugin/Scripts/build_mobile_ui.py .
 sh mobile/android/gradlew -p mobile/android :pluginStandalone:assembleDebug -PbeatmakerStandaloneOnly=true --console=plain
 ```

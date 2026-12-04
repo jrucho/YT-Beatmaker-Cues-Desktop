@@ -73,11 +73,17 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
       node.width=Math.max(1,Math.round(width*scale));node.height=Math.max(1,Math.round(height*scale));
       const context=node.getContext('2d');if(!context)return;context.scale(scale,scale);
       context.fillStyle=getComputedStyle(node).getPropertyValue('--accent')||'#c3ec52';
+      const incomplete=android&&(!displayed||displayed.progress<1);
+      if(incomplete){
+        context.globalAlpha=.2;
+        context.fillRect(0,(height-1)/2,width,1);
+        context.globalAlpha=1;
+      }
       if(!displayed)return;
       const peaks=displayed.peaks;
       const peak=Math.max(.01,...peaks);
       peaks.forEach((value,index)=>{
-        if(android&&displayed.progress<1&&value<=0)return;
+        if(incomplete&&value<=0)return;
         const h=Math.max(1,Math.min(1,value/peak)*(height-12));
         context.fillRect(index*width/peaks.length,(height-h)/2,Math.max(1,width/peaks.length-1),h);
       });
