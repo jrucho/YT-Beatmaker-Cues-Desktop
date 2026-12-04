@@ -10,6 +10,7 @@ import {usePlaybackFrame} from '../player/usePlaybackFrame';
 import {rememberWaveform} from '../mobile/waveforms';
 
 interface WaveformData {peaks:number[];progress:number;trackId?:string;ready?:boolean}
+interface NativeWaveformData extends WaveformData {duration:number}
 
 /** Native audio peaks, built off the audio callback; markers edit the current bank. */
 export function CueWaveform({padCount=16}:{padCount?:number}){
@@ -21,7 +22,7 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
   const root=useRef<HTMLDivElement>(null),canvas=useRef<HTMLCanvasElement>(null);
   const playhead=useRef<HTMLSpanElement>(null);
   const [data,setData]=useState<WaveformData>({peaks:[],progress:0});
-  const invoke=(window as unknown as {__pluginInvoke?: (name:string,request?:{trackId:string})=>Promise<WaveformData>}).__pluginInvoke;
+  const invoke=(window as unknown as {__pluginInvoke?: (name:string,request?:{trackId:string})=>Promise<NativeWaveformData>}).__pluginInvoke;
   const visible=true;
   const android=(window as Window & {__pluginPlatform?:string}).__pluginPlatform==='android';
   const displayed=data.trackId===track?.id?data:undefined;
@@ -32,7 +33,7 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
     let timer:ReturnType<typeof setTimeout>;
     const media=beatmakerMedia();
     const ready=()=>{const state=usePlayer.getState();return selectCurrent(state)?.id===track.id&&(android||state.status!=='loading'&&media.readyState>0);};
-    const accept=(value:WaveformData)=>{
+    const accept=(value:NativeWaveformData)=>{
       if(disposed||!ready()||value.ready===false||value.trackId!==track.id||!Array.isArray(value.peaks)||!value.peaks.length)return;
       visiblePeaks||=value.peaks.some(peak=>peak>0);
       setData(current=>current.trackId===value.trackId&&current.progress>value.progress?current:value);
@@ -53,7 +54,7 @@ export function CueWaveform({padCount=16}:{padCount?:number}){
     void poll();
     const unsubscribe=usePlayer.subscribe((state,previous)=>{if(state.status!==previous.status||state.duration!==previous.duration)void poll();});
     const wake=()=>{void poll();};
-    const opening=(event:Event)=>accept((event as CustomEvent<WaveformData>).detail);
+    const opening=(event:Event)=>accept((event as CustomEvent<NativeWaveformData>).detail);
     if(android){
       media.addEventListener('loadedmetadata',wake);document.addEventListener('visibilitychange',wake);
       window.addEventListener('plugin-song-waveform',opening);
